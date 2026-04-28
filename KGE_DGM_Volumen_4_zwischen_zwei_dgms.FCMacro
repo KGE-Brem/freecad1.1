@@ -1,0 +1,518 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+
+import FreeCAD as App
+import FreeCADGui as Gui
+import Part
+import Mesh
+from PySide import QtGui, QtWidgets, QtCore
+
+try:
+    active_file_with_path = App.ActiveDocument.FileName
+except:
+    App.Console.PrintMessage("Dieses Makro aus einer Zeichnung starten."+"\n")
+    App.Console.PrintMessage("Bitte zuerst eine Zeichnung anlegen und speichern"+"\n")
+    sys.exit(0)
+
+active_file_with_path = App.ActiveDocument.FileName
+active_filename = os.path.basename(active_file_with_path)
+ACTIVE_PATH = os.path.dirname(active_file_with_path)
+
+if ACTIVE_PATH == '':
+    ACTIVE_PATH = sys.argv[0] #setPathLatestDirectory
+
+doc = App.ActiveDocument
+MM_PER_M = 1000.0
+
+# ------------------------------------------------------------
+# Fortschrittssignal
+# ------------------------------------------------------------
+class ProgressEmitter(QtCore.QObject):
+    progress = QtCore.Signal(int, str)
+
+progress_emitter = ProgressEmitter()
+
+# ------------------------------------------------------------
+# Tri-Datenstruktur (optimiert)
+# ------------------------------------------------------------
+class Tri:
+    __slots__ = ("p1","p2","p3",
+                 "x1","y1","x2","y2","x3","y3",
+                 "xmin","xmax","ymin","ymax",
+                 "denom")
+
+    def __init__(self, p1, p2, p3):
+        self.p1, self.p2, self.p3 = p1, p2, p3
+
+        self.x1, self.y1 = p1.x, p1.y
+        self.x2, self.y2 = p2.x, p2.y
+        self.x3, self.y3 = p3.x, p3.y
+
+        self.xmin = min(self.x1, self.x2, self.x3)
+        self.xmax = max(self.x1, self.x2, self.x3)
+        self.ymin = min(self.y1, self.y2, self.y3)
+        self.ymax = max(self.y1, self.y2, self.y3)
+
+        self.denom = (self.y2 - self.y3)*(self.x1 - self.x3) + (self.x3 - self.x2)*(self.y1 - self.y3)
+
+# ------------------------------------------------------------
+# BVH-Knoten
+# ------------------------------------------------------------
+class BVHNode:
+    __slots__ = ("xmin","xmax","ymin","ymax","left","right","tris","is_leaf")
+
+    def __init__(self, xmin, xmax, ymin, ymax, left=None, right=None, tris=None):
+        self.xmin, self.xmax = xmin, xmax
+        self.ymin, self.ymax = ymin, ymax
+        self.left = left
+        self.right = right
+        self.tris = tris
+        self.is_leaf = (tris is not None)
+
+# ------------------------------------------------------------
+# Dreiecke extrahieren (FreeCAD 1.0 kompatibel)
+# ------------------------------------------------------------
+def extract_triangles(obj):
+    tris = []
+    faces = obj.Shape.Faces
+    total = len(faces)
+
+    for i, f in enumerate(faces):
+        pts, facets = f.tessellate(1.0)
+        for t in facets:
+            p1 = pts[t[0]]
+            p2 = pts[t[1]]
+            p3 = pts[t[2]]
+            tris.append(Tri(p1, p2, p3))
+
+        if total > 0 and i % 50 == 0:
+            pct = int(i / total * 20)
+            progress_emitter.progress.emit(pct, f"Trianguliere {obj.Name} …")
+
+    return tris
+
+# ------------------------------------------------------------
+# BVH-Aufbau
+# ------------------------------------------------------------
+def build_bvh(tris, idx_list, max_leaf=32):
+    xs = []
+    ys = []
+    for i in idx_list:
+        t = tris[i]
+        xs.extend([t.xmin, t.xmax])
+        ys.extend([t.ymin, t.ymax])
+
+    xmin, xmax = min(xs), max(xs)
+    ymin, ymax = min(ys), max(ys)
+
+    if len(idx_list) <= max_leaf:
+        leaf_tris = [tris[i] for i in idx_list]
+        return BVHNode(xmin, xmax, ymin, ymax, tris=leaf_tris)
+
+    dx = xmax - xmin
+    dy = ymax - ymin
+    axis = 0 if dx >= dy else 1
+
+    centroids = []
+    for i in idx_list:
+        t = tris[i]
+        cx = (t.x1 + t.x2 + t.x3) / 3.0
+        cy = (t.y1 + t.y2 + t.y3) / 3.0
+        centroids.append((i, cx, cy))
+
+    centroids.sort(key=lambda c: c[1] if axis == 0 else c[2])
+    mid = len(centroids) // 2
+
+    left_idx = [c[0] for c in centroids[:mid]]
+    right_idx = [c[0] for c in centroids[mid:]]
+
+    left = build_bvh(tris, left_idx, max_leaf)
+    right = build_bvh(tris, right_idx, max_leaf)
+
+    return BVHNode(xmin, xmax, ymin, ymax, left=left, right=right)
+
+# ------------------------------------------------------------
+# Punkt-in-Dreieck + Z-Interpolation
+# ------------------------------------------------------------
+def tri_intersect_z(tri, x, y):
+    if x < tri.xmin or x > tri.xmax or y < tri.ymin or y > tri.ymax:
+        return None
+
+    d = tri.denom
+    if abs(d) < 1e-12:
+        return None
+
+    a = ((tri.y2 - tri.y3)*(x - tri.x3) + (tri.x3 - tri.x2)*(y - tri.y3)) / d
+    if a < -1e-9:
+        return None
+
+    b = ((tri.y3 - tri.y1)*(x - tri.x3) + (tri.x1 - tri.x3)*(y - tri.y3)) / d
+    if b < -1e-9:
+        return None
+
+    c = 1.0 - a - b
+    if c < -1e-9:
+        return None
+
+    return a*tri.p1.z + b*tri.p2.z + c*tri.p3.z
+
+# ------------------------------------------------------------
+# BVH-Abfrage
+# ------------------------------------------------------------
+def bvh_query(node, x, y, best_z=None):
+    if node is None:
+        return best_z
+
+    if x < node.xmin or x > node.xmax or y < node.ymin or y > node.ymax:
+        return best_z
+
+    if node.is_leaf:
+        for tri in node.tris:
+            z = tri_intersect_z(tri, x, y)
+            if z is not None:
+                if best_z is None or z > best_z:
+                    best_z = z
+        return best_z
+
+    best_z = bvh_query(node.left, x, y, best_z)
+    best_z = bvh_query(node.right, x, y, best_z)
+    return best_z
+
+# ------------------------------------------------------------
+# automatische Rasterweite  min 0.05 m
+# ------------------------------------------------------------
+def compute_auto_raster(objA, objB):
+    bbA = objA.Shape.BoundBox
+    bbB = objB.Shape.BoundBox
+
+    xmin = min(bbA.XMin, bbB.XMin)
+    xmax = max(bbA.XMax, bbB.XMax)
+    ymin = min(bbA.YMin, bbB.YMin)
+    ymax = max(bbA.YMax, bbB.YMax)
+
+    dx = (xmax - xmin) / MM_PER_M
+    dy = (ymax - ymin) / MM_PER_M
+
+    target_points = 200000.0
+    if dx <= 0 or dy <= 0:
+        return 1.0
+
+    area = dx * dy
+    cell_area = area / target_points
+    base_step = cell_area ** 0.5
+
+    step_m = max(base_step, 0.05) # minimum 0.05 m
+    return step_m
+
+# ------------------------------------------------------------
+# Heatmap erzeugen
+# ------------------------------------------------------------
+def create_heatmap(points, dz_values):
+    import Draft
+
+    group = doc.addObject("App::DocumentObjectGroup", "Heatmap")
+
+    dz_min = min(dz_values)
+    dz_max = max(dz_values)
+    span = dz_max - dz_min if dz_max != dz_min else 1.0
+
+    for (x, y, z), dz in zip(points, dz_values):
+        t = (dz - dz_min) / span
+        r = t
+        g = 0.0
+        b = 1.0 - t
+
+        p = Draft.makePoint(x, y, z)
+        p.ViewObject.PointSize = 4
+        p.ViewObject.PointColor = (r, g, b)
+        group.addObject(p)
+
+    doc.recompute()
+
+
+# ------------------------------------------------------------
+# Differenzmodell erzeugen (Part)
+# ------------------------------------------------------------
+def create_difference_part(points, dz_values, index_map, nx, ny):
+    import Part
+
+    faces = []
+    face_colors = []
+
+    dz_min = min(dz_values)
+    dz_max = max(dz_values)
+    span = dz_max - dz_min if dz_max != dz_min else 1.0
+
+    def color_for_dz(dz):
+        t = (dz - dz_min) / span
+        r = t
+        g = 0.0
+        b = 1.0 - t
+        return (r, g, b)
+
+    def has(ix, iy):
+        return (ix, iy) in index_map
+
+    for ix in range(nx - 1):
+        for iy in range(ny - 1):
+
+            if not (has(ix, iy) and has(ix+1, iy) and has(ix, iy+1) and has(ix+1, iy+1)):
+                continue
+
+            v1 = index_map[(ix, iy)]
+            v2 = index_map[(ix+1, iy)]
+            v3 = index_map[(ix, iy+1)]
+            v4 = index_map[(ix+1, iy+1)]
+
+            p1 = App.Vector(points[v1][0], points[v1][1], points[v1][2] + dz_values[v1] * MM_PER_M)
+            p2 = App.Vector(points[v2][0], points[v2][1], points[v2][2] + dz_values[v2] * MM_PER_M)
+            p3 = App.Vector(points[v3][0], points[v3][1], points[v3][2] + dz_values[v3] * MM_PER_M)
+            p4 = App.Vector(points[v4][0], points[v4][1], points[v4][2] + dz_values[v4] * MM_PER_M)
+
+            # Dreieck 1
+            f1 = Part.Face(Part.makePolygon([p1, p2, p3, p1]))
+            faces.append(f1)
+            face_colors.append(color_for_dz(dz_values[v1]))
+
+            # Dreieck 2
+            f2 = Part.Face(Part.makePolygon([p2, p4, p3, p2]))
+            faces.append(f2)
+            face_colors.append(color_for_dz(dz_values[v2]))
+
+    if not faces:
+        App.Console.PrintMessage("Differenzmodell: keine vollständigen Rasterzellen vorhanden.\n")
+        return
+
+    shell = Part.makeShell([f for f in faces])
+    solid = doc.addObject("Part::Feature", "Differenzmodell")
+    solid.Shape = shell
+
+    solid.ViewObject.DiffuseColor = face_colors
+    solid.ViewObject.DisplayMode = "Flat Lines"
+
+    doc.recompute()
+
+# ------------------------------------------------------------
+# Export des Rasters
+# ------------------------------------------------------------
+def save_csv(points, dz_values, index_map, nx, ny):
+    dlg = QtGui.QFileDialog()
+    dlg.setAcceptMode(QtGui.QFileDialog.AcceptSave)
+    dlg.setNameFilter("CSV Dateien (*.csv)")
+    dlg.setDefaultSuffix("csv")
+    dlg.setDirectory(ACTIVE_PATH)
+
+    #print(nx)
+    #print(ny)
+    
+    if dlg.exec_():
+        path = dlg.selectedFiles()[0]
+    else:
+        return False
+
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        f.write("x_m,y_m,zB_,dz_m, idx_in_map\n")
+        for (x, y, zB), dz, nr in zip(points, dz_values, index_map):
+            f.write(f"{x/1000.0:.3f},{y/1000.0:.3f},{zB/1000.0:.3f},{dz:.6f},{nr}\n")
+
+    QtGui.QMessageBox.information(None, "Export abgeschlossen",
+                                  f"CSV erfolgreich gespeichert:\n{path}")
+
+    return True
+
+# ------------------------------------------------------------
+# Volumenberechnung (Raster + BVH)
+# ------------------------------------------------------------
+def compute_volume_raster_bvh(objA, objB, raster_m, make_heatmap, make_diff, make_csv):
+    progress_emitter.progress.emit(0, "Extrahiere Dreiecke …")
+    trisA = extract_triangles(objA)
+    trisB = extract_triangles(objB)
+
+    progress_emitter.progress.emit(20, "Baue BVH A …")
+    idxA = list(range(len(trisA)))
+    bvhA = build_bvh(trisA, idxA)
+
+    progress_emitter.progress.emit(30, "Baue BVH B …")
+    idxB = list(range(len(trisB)))
+    bvhB = build_bvh(trisB, idxB)
+
+    bbA = objA.Shape.BoundBox
+    bbB = objB.Shape.BoundBox
+
+    xmin = min(bbA.XMin, bbB.XMin)
+    xmax = max(bbA.XMax, bbB.XMax)
+    ymin = min(bbA.YMin, bbB.YMin)
+    ymax = max(bbA.YMax, bbB.YMax)
+
+    if raster_m is None:
+        raster_m = compute_auto_raster(objA, objB)
+
+    step_mm = raster_m * MM_PER_M
+    cell_area_m2 = raster_m * raster_m
+
+    nx = max(1, int((xmax - xmin) / step_mm))
+    ny = max(1, int((ymax - ymin) / step_mm))
+    total = nx * ny
+
+    if total == 0:
+        return raster_m, 0.0, 0.0, 0.0
+
+    vol_pos = 0.0
+    vol_neg = 0.0
+
+    points = []
+    dz_values = []
+    index_map = {}  # (ix, iy) -> index in points
+
+    count = 0
+    for ix in range(nx):
+        x = xmin + (ix + 0.5) * step_mm
+        for iy in range(ny):
+            y = ymin + (iy + 0.5) * step_mm
+
+            zA = bvh_query(bvhA, x, y)
+            zB = bvh_query(bvhB, x, y)
+
+            if zA is None or zB is None:
+                continue
+
+            dz_m = (zA - zB) / MM_PER_M
+            dV = dz_m * cell_area_m2
+
+            if dV > 0:
+                vol_pos += dV
+            else:
+                vol_neg += dV
+
+            if make_heatmap or make_diff or make_csv:
+                idx = len(points)
+                points.append((x, y, zB))
+                dz_values.append(dz_m)
+                index_map[(ix, iy)] = idx
+
+            count += 1
+            if count % 1000 == 0:
+                pct = 30 + int(count / total * 70)
+                if pct > 99:
+                    pct = 99
+                progress_emitter.progress.emit(pct, "Berechne Raster …")
+
+
+    if make_heatmap:
+        create_heatmap(points, dz_values)
+
+    if make_diff:
+	    create_difference_part(points, dz_values, index_map, nx, ny)
+        
+    if make_csv:
+        save_csv(points, dz_values, index_map, nx, ny)
+        #export_csv(points, dz_values, "dgm_raster_export.csv")
+
+
+    vol_net = vol_pos + vol_neg
+    progress_emitter.progress.emit(100, "Berechnung abgeschlossen.")
+    return raster_m, vol_pos, vol_neg, vol_net
+
+# ------------------------------------------------------------
+# GUI-Dialog
+# ------------------------------------------------------------
+class VolumeDialog(QtWidgets.QDialog):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Volumen zwischen zwei DGMs (BVH-Raster)")
+        self.setMinimumWidth(480)
+
+        layout = QtWidgets.QVBoxLayout()
+
+        self.comboA = QtWidgets.QComboBox()
+        self.comboB = QtWidgets.QComboBox()
+
+        for obj in doc.Objects:
+            if hasattr(obj, "Shape") and len(obj.Shape.Faces) > 0:
+                self.comboA.addItem(obj.Name)
+                self.comboB.addItem(obj.Name)
+
+        layout.addWidget(QtWidgets.QLabel("Objekt A:"))
+        layout.addWidget(self.comboA)
+        layout.addWidget(QtWidgets.QLabel("Objekt B:"))
+        layout.addWidget(self.comboB)
+
+        self.comboRaster = QtWidgets.QComboBox()
+        self.comboRaster.addItem("Automatisch")
+        self.comboRaster.addItem("0.1 m")
+        self.comboRaster.addItem("0.25 m")
+        self.comboRaster.addItem("0.5 m")
+        self.comboRaster.addItem("1.0 m")
+        self.comboRaster.addItem("2.0 m")
+        self.comboRaster.addItem("5.0 m")
+        self.comboRaster.addItem("10.0 m")
+        self.comboRaster.addItem("20.0 m")
+        self.comboRaster.addItem("50.0 m")
+
+        layout.addWidget(QtWidgets.QLabel("Rasterauflösung:"))
+        layout.addWidget(self.comboRaster)
+
+        self.checkHeatmap = QtWidgets.QCheckBox("Heatmap erzeugen Achtung: sehr langsam")
+        self.checkDiff = QtWidgets.QCheckBox("Differenzmodell erzeugen")
+
+        layout.addWidget(self.checkHeatmap)
+        layout.addWidget(self.checkDiff)
+
+        self.checkCSV = QtWidgets.QCheckBox("CSV-Export erzeugen")
+        layout.addWidget(self.checkCSV)
+
+        self.progress = QtWidgets.QProgressBar()
+        layout.addWidget(self.progress)
+
+        self.button = QtWidgets.QPushButton("Volumen berechnen")
+        self.button.clicked.connect(self.run_calc)
+        layout.addWidget(self.button)
+
+        self.result = QtWidgets.QTextEdit()
+        self.result.setReadOnly(True)
+        layout.addWidget(self.result)
+
+        self.btn_close = QtWidgets.QPushButton("Schließen")
+        layout.addWidget(self.btn_close)
+
+        progress_emitter.progress.connect(self.update_progress)
+
+        self.setLayout(layout)
+
+        self.btn_close.clicked.connect(self.close)
+
+    def update_progress(self, value, text):
+        self.progress.setValue(value)
+        self.progress.setFormat(text)
+
+    def run_calc(self):
+        objA = doc.getObject(self.comboA.currentText())
+        objB = doc.getObject(self.comboB.currentText())
+
+        raster_text = self.comboRaster.currentText()
+        if raster_text == "Automatisch":
+            raster_m = None
+        else:
+            raster_m = float(raster_text.replace(" m", ""))
+
+        make_heatmap = self.checkHeatmap.isChecked()
+        make_diff = self.checkDiff.isChecked()
+        make_csv = self.checkCSV.isChecked()
+
+        self.progress.setValue(0)
+        self.result.setText("Starte Berechnung …")
+
+        raster_used, vol_pos, vol_neg, vol_net = compute_volume_raster_bvh(
+            objA, objB, raster_m, make_heatmap, make_diff, make_csv
+        )
+
+        text = (
+            f"Rasterweite: {(f'{raster_used:.3f} m automatisch' if raster_m is None else f'{raster_used:.3f} m')}\n"
+            f"Auftrag (A über B): {vol_pos:.3f} m³\n"
+            f"Abtrag (B über A): {vol_neg:.3f} m³\n"
+            f"Netto-Volumen: {vol_net:.3f} m³\n"
+        )
+        self.result.setText(text)
+
+dlg = VolumeDialog()
+dlg.exec_()

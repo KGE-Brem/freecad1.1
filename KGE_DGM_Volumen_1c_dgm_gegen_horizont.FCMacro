@@ -1,0 +1,621 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+
+from PySide import QtGui, QtCore
+import FreeCAD as App
+import FreeCADGui as Gui
+import Part
+
+EPS = 1e-6  # sinnvoll für Meter-Geometrie
+
+FAKTOREN = []
+
+# ------------------------------------------------------------
+# Geometrische Hilfsfunktionen (alles in Metern)
+# ------------------------------------------------------------
+
+def triangle_area_3d_alt(p1, p2, p3):
+    v1 = p2 - p1
+    v2 = p3 - p1
+    return 0.5 * v1.cross(v2).Length
+
+def triangle_area_3d(p1, p2, p3, utm_reduction = False, utm_mode = 1, height_mode = 1, radius_km = 6382.0, geoid_m = 42.0, formula = 1, x_mittel = 0.0, y_mittel = 0.0, z_mittel = 0.0):
+    global FAKTOREN
+    faktor = 1.0
+    if utm_reduction:
+        #print("UTM:", utm_reduction, utm_mode, height_mode, radius_km, geoid_m, formula, x_mittel, y_mittel, z_mittel)
+        if utm_mode == 2:      # maschenmitte
+            x_mittel = (p1[0] + p2[0] + p3[0]) / 3.0
+            y_mittel = (p1[1] + p2[1] + p3[1]) / 3.0
+        if height_mode == 2:   # maschenmitte
+            z_mittel = (p1[2] + p2[2] + p3[2]) / 3.0
+        #print("UTM  :", utm_reduction, utm_mode, height_mode, radius_km, geoid_m, formula, x_mittel, y_mittel, z_mittel)
+        utm_faktor = 0.9996
+        formula_ = int(formula//10.0)
+        utm_faktor_manuell = formula - (10.0 * formula_)
+        #print(formula, formula_, utm_faktor_manuell)
+        ost_mittel_km = x_mittel / 1000.0
+        if ost_mittel_km < 100.0:
+            ost_mittel_km = 500.0
+        utm_zone = int(ost_mittel_km // 1000)
+        koord_meridian_km = utm_zone * 1000 + 500
+        
+        undulation_km = geoid_m / 1000.0
+        hoehe_ellip_km = z_mittel / 1000.0 + undulation_km
+        
+        #
+        if formula_ == 1:
+            faktor = 1.0 / ( (1.0 + ((ost_mittel_km - koord_meridian_km)**2)/(2.0 * radius_km**2) - (hoehe_ellip_km / radius_km)) * utm_faktor )
+        elif formula_ == 2:
+            #hoehe_ellip_km = 0
+            faktor = 1.0 / ( (1.0 + ((ost_mittel_km - koord_meridian_km)**2)/(2.0 * radius_km**2) - 0) * utm_faktor )
+        elif formula_ == 3:
+            #  utm_faktor manuell eingeben - zB aus massstabszonenkarte etc.
+            faktor = 1.0 / ( (1.0 - (hoehe_ellip_km / radius_km)) * utm_faktor_manuell)
+        elif formula_ == 4:
+            # utm_faktor manuell eingeben zB fuer Tschechische Republik
+            faktor = 1.0 / utm_faktor_manuell
+        else:
+            faktor = 1.0 / 1.0
+      
+    #print('faktor = ', faktor) 
+    FAKTOREN.append(faktor) 
+    dx_12 = p2[0] - p1[0]
+    dy_12 = p2[1] - p1[1]
+    dz_12 = p2[2] - p1[2]
+    s_2d_12 = (dx_12 * dx_12 + dy_12 * dy_12)**0.5 * faktor
+    s_3d_12 = (s_2d_12 * s_2d_12 + dz_12 * dz_12)**0.5
+    dx_13 = p3[0] - p1[0]
+    dy_13 = p3[1] - p1[1]
+    dz_13 = p3[2] - p1[2]
+    s_2d_13 = (dx_13 * dx_13 + dy_13 * dy_13)**0.5 * faktor
+    s_3d_13 = (s_2d_13 * s_2d_13 + dz_13 * dz_13)**0.5
+    dx_23 = p3[0] - p2[0]
+    dy_23 = p3[1] - p2[1]
+    dz_23 = p3[2] - p2[2]
+    s_2d_23 = (dx_23 * dx_23 + dy_23 * dy_23)**0.5 * faktor
+    s_3d_23 = (s_2d_23 * s_2d_23 + dz_23 * dz_23)**0.5
+    flaeche_2d = flaeche_heron(s_2d_12, s_2d_23, s_2d_13)
+    flaeche_3d = flaeche_heron(s_3d_12, s_3d_23, s_3d_13)
+    return flaeche_2d, flaeche_3d
+
+def flaeche_heron(seite_a, seite_b, seite_c):
+    # dreiecksflaeche nach satz des heron
+    s = (seite_a + seite_b + seite_c) * 0.5
+    flaeche = (s * (s - seite_a) * (s - seite_b) * (s - seite_c))**0.5
+    return flaeche
+
+def polygon_area_xy(pts):
+    A = 0.0
+    n = len(pts)
+    #print('n=',n)
+    for i in range(n):
+        x1, y1 = pts[i].x, pts[i].y
+        x2, y2 = pts[(i+1) % n].x, pts[(i+1) % n].y
+        A += x1 * y2 - x2 * y1
+    return abs(A) * 0.5
+
+def interpolate(p1, p2, z0):
+    if abs(p2.z - p1.z) < EPS:
+        return App.Vector(p1.x, p1.y, z0)
+    t = (z0 - p1.z) / (p2.z - p1.z)
+    return App.Vector(
+        p1.x + t * (p2.x - p1.x),
+        p1.y + t * (p2.y - p1.y),
+        z0
+    )
+
+def prism_volume(poly, z0, utm_reduction = False, utm_mode = 1, height_mode = 1, radius_km = 6382.0, geoid_m = 42.0, formula = 1, x_mittel = 0.0, y_mittel = 0.0, z_mittel = 0.0):
+    if len(poly) < 3:
+        return 0.0
+
+    V = 0.0
+    
+    for i in range(1, len(poly)-1):
+        p0 = poly[0]
+        p1 = poly[i]
+        p2 = poly[i+1]
+        #print('len(poly)=',len(poly),'i = ', i)
+        tri_xy = [
+            App.Vector(p0.x, p0.y, 0.0),
+            App.Vector(p1.x, p1.y, 0.0),
+            App.Vector(p2.x, p2.y, 0.0)
+        ]
+        #A_xy = polygon_area_xy(tri_xy)
+        f_2d, f_3d = triangle_area_3d(poly[0], poly[i], poly[i+1], utm_reduction, utm_mode, height_mode, radius_km, geoid_m, formula, x_mittel, y_mittel, z_mittel)
+        A_xy = f_2d
+        h_mean = ((p0.z - z0) + (p1.z - z0) + (p2.z - z0)) / 3.0
+        V += A_xy * h_mean
+
+    return V
+
+def polygon_surface_3d(poly, utm_reduction = False, utm_mode = 1, height_mode = 1, radius_km = 6382.0, geoid_m = 42.0, formula = 1, x_mittel = 0.0, y_mittel = 0.0, z_mittel = 0.0):
+    if len(poly) < 3:
+        return 0.0
+    A_2d = 0.0
+    A_3d = 0.0
+    for i in range(1, len(poly)-1):
+        f_2d, f_3d = triangle_area_3d(poly[0], poly[i], poly[i+1], utm_reduction, utm_mode, height_mode, radius_km, geoid_m, formula, x_mittel, y_mittel, z_mittel)
+        A_2d += f_2d
+        A_3d += f_3d #alt war: triangle_area_3d_alt(poly[0], poly[i], poly[i+1])
+    return A_2d, A_3d
+
+def split_triangle_by_plane(p0, p1, p2, z0):
+    pts = [p0, p1, p2]
+    dz = [pt.z - z0 for pt in pts]
+
+    pos, neg, zero = [], [], []
+    for i, d in enumerate(dz):
+        if d > EPS:
+            pos.append(i)
+        elif d < -EPS:
+            neg.append(i)
+        else:
+            zero.append(i)
+
+    result = []
+
+    # komplett oben
+    if len(neg) == 0 and len(pos) > 0:
+        result.append((pts, +1))
+        return result
+
+    # komplett unten
+    if len(pos) == 0 and len(neg) > 0:
+        result.append((pts, -1))
+        return result
+
+    # 1 oben, 2 unten
+    if len(pos) == 1 and len(neg) == 2 and len(zero) == 0:
+        ia = pos[0]
+        ib, ic = neg
+        A, B, C = pts[ia], pts[ib], pts[ic]
+
+        Iab = interpolate(A, B, z0)
+        Iac = interpolate(A, C, z0)
+
+        result.append(([A, Iab, Iac], +1))
+        result.append(([B, C, Iac, Iab], -1))
+        return result
+
+    # 2 oben, 1 unten
+    if len(pos) == 2 and len(neg) == 1 and len(zero) == 0:
+        ia, ib = pos
+        ic = neg[0]
+        A, B, C = pts[ia], pts[ib], pts[ic]
+
+        Iac = interpolate(A, C, z0)
+        Ibc = interpolate(B, C, z0)
+
+        result.append(([A, B, Ibc, Iac], +1))
+        result.append(([C, Iac, Ibc], -1))
+        return result
+
+    # 1 auf Ebene, 1 oben, 1 unten
+    if len(zero) == 1 and len(pos) == 1 and len(neg) == 1:
+        io = zero[0]
+        ip = pos[0]
+        ineg = neg[0]
+
+        O, P, N = pts[io], pts[ip], pts[ineg]
+        I = interpolate(P, N, z0)
+
+        result.append(([O, P, I], +1))
+        result.append(([O, I, N], -1))
+        return result
+
+    return result
+
+
+# ------------------------------------------------------------
+# GUI
+# ------------------------------------------------------------
+
+class VolumeDialog(QtGui.QDialog):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("DGM Volumen- und Flächenberechnung (m)")
+        self.resize(750, 450)
+
+        layout = QtGui.QVBoxLayout()
+
+        # -------------------------------
+        # DGM Auswahl
+        # -------------------------------
+        self.objCombo = QtGui.QComboBox()
+        for obj in App.ActiveDocument.Objects:
+            if hasattr(obj, "Shape") and isinstance(obj.Shape, Part.Shape):
+                if 'Compound' in obj.Name and obj.ViewObject.Visibility == True:
+                    self.objCombo.addItem(obj.Name)
+        layout.addWidget(QtGui.QLabel("DGM-Objekt (Compound):"))
+        layout.addWidget(self.objCombo)
+
+        # -------------------------------
+        # Z-Wert
+        # -------------------------------
+        self.zInput = QtGui.QLineEdit()
+        self.zInput.setText("0.000")
+        layout.addWidget(QtGui.QLabel("Abrechnungshöhe Z-Wert (m):"))
+        layout.addWidget(self.zInput)
+
+        # -------------------------------
+        # Checkbox: UTM-Reduktion
+        # -------------------------------
+        self.utmCheck = QtGui.QCheckBox("UTM‑Reduktion berücksichtigen?")
+        self.utmCheck.setChecked(False)
+        layout.addWidget(self.utmCheck)
+
+        # -------------------------------
+        # Dynamische UTM-Optionen
+        # -------------------------------
+        self.utmOptionsWidget = QtGui.QWidget()
+        utmLayout = QtGui.QVBoxLayout()
+
+        # a) UTM-Reduktion: Gebietsmitte / Maschenmitte
+        self.utmModeCombo = QtGui.QComboBox()
+        self.utmModeCombo.addItems([
+            "1 - UTM Reduktion Gebietsmitte",
+            "2 - UTM Reduktion Maschenmitte"
+        ])
+        utmLayout.addWidget(QtGui.QLabel("UTM-Reduktionsmethode:"))
+        utmLayout.addWidget(self.utmModeCombo)
+
+        # b) Höhenreduktion: Gebietsmitte / Maschenmitte
+        self.heightModeCombo = QtGui.QComboBox()
+        self.heightModeCombo.addItems([
+            "1 - Höhenreduktion Gebietsmitte",
+            "2 - Höhenreduktion Maschenmitte"
+        ])
+        utmLayout.addWidget(QtGui.QLabel("Höhenreduktionsmethode:"))
+        utmLayout.addWidget(self.heightModeCombo)
+
+        # c) Radius Schmiegkugel
+        # http://www.in-dubio-pro-geo.de/?file=ellip/latit0
+        self.radiusInput = QtGui.QLineEdit()
+        self.radiusInput.setText("6382")
+        utmLayout.addWidget(QtGui.QLabel("Radius Gaußsche Schmiegkugel (km):"))
+        utmLayout.addWidget(self.radiusInput)
+
+        # d) Geoidundulation
+        self.geoidInput = QtGui.QLineEdit()
+        self.geoidInput.setText("42.0")
+        utmLayout.addWidget(QtGui.QLabel("Geoidundulation (m):"))
+        utmLayout.addWidget(self.geoidInput)
+
+        # e) Reduktionsformel 1–4
+        self.formulaCombo = QtGui.QComboBox()
+        self.formulaCombo.addItems([
+            "1 - Reduktionsformel 1: 1.0 / ( (1.0 + ((ost_mittel_km - koord_meridian_km)**2)/(2.0 * radius_km**2) - (hoehe_ellip_km / radius_km)) * utm_faktor )",
+            "2 - Reduktionsformel 2: 1.0 / ( (1.0 + ((ost_mittel_km - koord_meridian_km)**2)/(2.0 * radius_km**2) - 0) * utm_faktor )",
+            "3 - Reduktionsformel 3: 1.0 / ( (1.0 - (hoehe_ellip_km / radius_km)) * utm_faktor_manuell )",
+            "4 - Reduktionsformel 4: 1.0 / utm_faktor_manuell"
+        ])
+        utmLayout.addWidget(QtGui.QLabel("Reduktionsformel für Strecken:"))
+        utmLayout.addWidget(self.formulaCombo)
+        
+        # f) utm_faktor_manuell
+        self.utm_manuellInput = QtGui.QLineEdit()
+        self.utm_manuellInput.setText("0.9996")
+        utmLayout.addWidget(QtGui.QLabel("utm_faktor_manuell (0.9996 - 1.0010) für Formel 3 bzw 4 :"))
+        utmLayout.addWidget(self.utm_manuellInput)      
+
+        self.utmOptionsWidget.setLayout(utmLayout)
+        self.utmOptionsWidget.setVisible(False)
+        layout.addWidget(self.utmOptionsWidget)
+
+        # Checkbox steuert Sichtbarkeit
+        self.utmCheck.toggled.connect(self.utmOptionsWidget.setVisible)
+
+        # -------------------------------
+        # Fortschrittsbalken
+        # -------------------------------
+        self.progress_0 = QtGui.QProgressBar()
+        self.progress_0.setMinimum(0)
+        self.progress_0.setMaximum(100)
+        self.progress_0.setValue(0)
+        self.progress_0.setVisible(False)
+        self.progress_0.setTextVisible(False)
+        layout.addWidget(self.progress_0)
+                
+        self.progress = QtGui.QProgressBar()
+        self.progress.setMinimum(0)
+        self.progress.setMaximum(100)
+        self.progress.setValue(0)
+        self.progress.setVisible(False)
+        layout.addWidget(self.progress)
+
+        # -------------------------------
+        # Log-Ausgabe
+        # -------------------------------
+        self.log_box = QtGui.QTextEdit()
+        self.log_box.setPlaceholderText("Hier wird das Ergebnis angezeigt:")
+        self.log_box.setFont(QtGui.QFont("Courier", 10))
+        layout.addWidget(self.log_box)
+
+        # -------------------------------
+        # Buttons
+        # -------------------------------
+        btnLayout = QtGui.QHBoxLayout()
+        okBtn = QtGui.QPushButton("Berechnen")
+        okBtn.clicked.connect(self.compute)
+        clearBtn = QtGui.QPushButton("Protokoll löschen")
+        clearBtn.clicked.connect(self.log_box.clear)
+        cancelBtn = QtGui.QPushButton("Abbrechen")
+        cancelBtn.clicked.connect(self.close)
+        btnLayout.addWidget(okBtn)
+        btnLayout.addWidget(clearBtn)
+        btnLayout.addWidget(cancelBtn)
+        layout.addLayout(btnLayout)
+
+        self.setLayout(layout)
+
+    # ------------------------------------------------------------
+    # compute()
+    # ------------------------------------------------------------
+    def compute(self):
+        global FAKTOREN
+        FAKTOREN = []
+        name = self.objCombo.currentText()
+        obj = App.ActiveDocument.getObject(name)
+        z0 = float(self.zInput.text())
+
+        # -------------------------------
+        # UTM-Optionen auslesen
+        # -------------------------------
+        utm_reduction = self.utmCheck.isChecked()
+
+        if utm_reduction:
+            utm_mode = self.utmModeCombo.currentText()
+            height_mode = self.heightModeCombo.currentText()
+            radius_km = float(self.radiusInput.text())
+            if radius_km > 6400:
+                radius_km = 6400
+                self.radiusInput.setText("6400")
+            if radius_km < 6356:
+                radius_km = 6356
+                self.radiusInput.setText("6356")
+            geoid_m = float(self.geoidInput.text())
+            if geoid_m < -110.0:
+                geoid_m = -110.0
+                self.geoidInput.setText("-110.0")
+            if geoid_m > 110.0:
+                geoid_m = 110.0
+                self.geoidInput.setText("110.0")
+            formula = self.formulaCombo.currentText()
+            utm_faktor_manuell = float(self.utm_manuellInput.text())
+            if utm_faktor_manuell < 0.9996:
+                utm_faktor_manuell = 0.9996
+                self.utm_manuellInput.setText("0.9996")
+            if utm_faktor_manuell > 1.001:
+                utm_faktor_manuell = 1.001
+                self.utm_manuellInput.setText("1.001")
+            utm_mode = int(utm_mode[0])
+            height_mode = int(height_mode[0])
+            formula = int(formula[0]) * 10.0 + utm_faktor_manuell
+        else:
+            utm_mode = None
+            height_mode = None
+            radius_km = None
+            geoid_m = None
+            formula = None
+
+        # (Optional: später in Berechnung einbauen)
+        # print("UTM:", utm_reduction, utm_mode, height_mode, radius_km, geoid_m, formula)
+        # utm_reduction, utm_mode, height_mode, radius_km, geoid_m, formula
+        # utm_reduction = False, utm_mode = 1, height_mode = 1, radius_km = 6382.0, geoid_m = 42.0, formula = 1
+
+        shape = obj.Shape
+        
+        self.progress_0.setVisible(True)
+        self.progress_0.setValue(0)
+
+        self.progress.setVisible(True)
+        self.progress.setValue(0)
+        App.Gui.updateGui()
+
+        # x_min / x_max / y_min / y_max / z_min / z_max in m
+
+        anz_maschen = 0
+        anz_punkte = 0
+        x_min = float("inf")
+        y_min = float("inf")
+        z_min = float("inf")
+
+        x_max = float("-inf")
+        y_max = float("-inf")
+        z_max = float("-inf")
+
+        summe_x = 0
+        summe_y = 0
+        summe_z = 0
+        
+        schritt = 1
+        step_value = 0
+        for face in shape.Faces:
+            for v in face.Vertexes:
+                x_value = (v.Point.x / 1000.0)
+                y_value = (v.Point.y / 1000.0)
+                z_value = (v.Point.z / 1000.0)
+
+                summe_x = summe_x + x_value
+                summe_y = summe_y + y_value
+                summe_z = summe_z + z_value
+
+                if x_value < x_min: x_min = x_value
+                if x_value > x_max: x_max = x_value
+                if y_value < y_min: y_min = y_value
+                if y_value > y_max: y_max = y_value
+                if z_value < z_min: z_min = z_value
+                if z_value > z_max: z_max = z_value
+
+                anz_punkte = anz_punkte + 1
+            anz_maschen = anz_maschen + 1
+            if anz_maschen % 1000 == 0:
+                step_value = step_value + schritt
+                step_value = max(0, min(step_value, self.progress_0.maximum()))
+                self.progress_0.setValue(step_value)
+            if anz_maschen % 100000 == 0:
+                schritt = schritt * -1
+
+        x_mittel = summe_x / anz_punkte
+        y_mittel = summe_y / anz_punkte
+        z_mittel = summe_z / anz_punkte
+        
+        vol_above_abs = 0.0
+        vol_below_abs = 0.0
+        V_bal = 0.0
+
+        surf_above = 0.0
+        surf_below = 0.0
+        base_above = 0.0
+        base_below = 0.0
+
+        total_surface = 0.0
+        total_base = 0.0
+
+        faces = shape.Faces
+        total_faces = len(faces)
+        count = 0
+
+        for face in faces:
+            count += 1
+            self.progress.setValue(int(100 * count / max(1, total_faces)))
+            App.Gui.updateGui()
+
+            if len(face.Vertexes) != 3:
+                continue
+
+            # Punkte in Meter
+            p = [
+                App.Vector(v.Point.x/1000.0, v.Point.y/1000.0, v.Point.z/1000.0)
+                for v in face.Vertexes
+            ]
+
+            #A3d_full = triangle_area_3d_alt(p[0], p[1], p[2])
+
+            #Axy_full = polygon_area_xy([
+            #   App.Vector(pt.x, pt.y, 0.0) for pt in p
+            #])
+            
+            Axy_full, A3d_full = triangle_area_3d(p[0], p[1], p[2], utm_reduction, utm_mode, height_mode, radius_km, geoid_m, formula, x_mittel, y_mittel, z_mittel)
+
+            total_base += Axy_full
+            total_surface += A3d_full
+			
+            z1, z2, z3 = p[0].z, p[1].z, p[2].z
+            h_mean_full = ((z1 - z0) + (z2 - z0) + (z3 - z0)) / 3.0
+            V_bal += Axy_full * h_mean_full
+
+            parts = split_triangle_by_plane(p[0], p[1], p[2], z0)
+            if not parts:
+                continue
+
+            for poly, sign in parts:
+                V = prism_volume(poly, z0, utm_reduction, utm_mode, height_mode, radius_km, geoid_m, formula, x_mittel, y_mittel, z_mittel)
+                #Axy = polygon_area_xy([
+                #   App.Vector(pt.x, pt.y, 0.0) for pt in poly
+                #])
+                #A3d = polygon_surface_3d(poly)
+                Axy, A3d = polygon_surface_3d(poly, utm_reduction, utm_mode, height_mode, radius_km, geoid_m, formula, x_mittel, y_mittel, z_mittel)
+
+                if sign > 0:
+                    vol_above_abs += abs(V)
+                    base_above += Axy
+                    surf_above += A3d
+                else:
+                    vol_below_abs += abs(V)
+                    base_below += Axy
+                    surf_below += A3d
+
+        if total_base > 0.0:
+            z_mean = z0 + V_bal / total_base
+        else:
+            z_mean = float('nan')
+
+        self.progress_0.setVisible(False)
+        self.progress.setVisible(False)
+        #print(len(FAKTOREN), sum(FAKTOREN), sum(FAKTOREN)/len(FAKTOREN), min(FAKTOREN), max(FAKTOREN))
+        if not utm_reduction:
+            msg = (
+                f"gewähltes DGM  : {name} \n\n"
+                f"Beachte: die Berechnungen erfolgen hier ohne Rücktransformation der Seitenlängen \n"
+                f"         auf das Projektgebiet ! (keine Rücktransformation der Verzerrungen durch \n"
+                f"         UTM-Projektion und Höhenreduktion) \n\n"
+                f"Anzahl Maschen : {anz_maschen} \n"
+                f"Anzahl Punkte  : {anz_punkte} \n\n"
+                f"X_min des DGM  : {x_min:_.3f} m\n"
+                f"X_max des DGM  : {x_max:_.3f} m\n"
+                f"X_mittel Koord.: {x_mittel:_.3f} m\n\n"
+                f"Y_min des DGM  : {y_min:_.3f} m\n"
+                f"Y_max des DGM  : {y_max:_.3f} m\n"
+                f"Y_mittel Koord.: {y_mittel:_.3f} m\n\n"
+                f"Z_min des DGM  : {z_min:_.3f} m\n"
+                f"Z_max des DGM  : {z_max:_.3f} m\n"
+                f"Z_mittel Koord.: {z_mittel:_.3f} m\n\n"
+                f"Abrechnungshöhe: {z0:_.4f} m\n\n"
+                f"Volumen oberhalb                 : {vol_above_abs:_.2f} m³\n"
+                f"Volumen unterhalb                : {vol_below_abs:_.2f} m³\n"
+                f"Ausgeglichen (signiert)          : {V_bal:_.2f} m³\n\n"
+                f"Horizontale Grundfläche oberhalb : {base_above:_.2f} m²\n"
+                f"Horizontale Grundfläche unterhalb: {base_below:_.2f} m²\n"
+                f"Gesamte Grundfläche              : {total_base:_.2f} m²\n\n"
+                f"Oberfläche oberhalb              : {surf_above:_.2f} m²\n"
+                f"Oberfläche unterhalb             : {surf_below:_.2f} m²\n"
+                f"Gesamte Oberfläche               : {total_surface:_.2f} m²\n\n"
+                f"Mittlere Z-Höhe: {z_mean:_.5f} m\n"
+                f"----------------------------------\n\n"
+            )
+        if utm_reduction:
+            formula_ = int(formula//10.0)
+            #print(formula_)
+            msg = (f"gewähltes DGM  : {name} \n\n")
+            msg = msg + (
+                f"Beachte: die Berechnungen erfolgen hier mit Rücktransformation der Seitenlängen \n"
+                f"         auf das Projektgebiet ! (Rücktransformation der Verzerrungen durch \n"
+                f"         UTM-Projektion und Höhenreduktion) \n\n"
+                )
+            if utm_mode == 1:msg = msg + ("UTM Reduktionsmethode  : Gebietsmitte \n")
+            if utm_mode == 2:msg = msg + ("UTM Reduktionsmethode  : Maschenmitte \n")
+            if height_mode == 1:msg = msg + ("Höhenreduktionsmethode : Gebietsmitte \n")
+            if height_mode == 2:msg = msg + ("Höhenreduktionsmethode : Maschenmitte \n")
+            if formula_ == 1:msg = msg + ("Reduktionsformel       : 1.0 / ( (1.0 + ((ost_mittel_km - koord_meridian_km)**2)/(2.0 * radius_km**2) - (hoehe_ellip_km / radius_km)) * utm_faktor ) \n")        
+            if formula_ == 2:msg = msg + ("Reduktionsformel (h=0) : 1.0 / ( (1.0 + ((ost_mittel_km - koord_meridian_km)**2)/(2.0 * radius_km**2) - 0.0 ) * utm_faktor ) \n")
+            if formula_ == 3:msg = msg + ("Reduktionsformel       : 1.0 / ( (1.0 - (hoehe_ellip_km / radius_km)) * utm_faktor_manuell ) \n" )
+            if formula_ == 4:msg = msg + ("Reduktionsformel       : 1.0 / utm_faktor_manuell  \n")
+            msg = msg + (f"\nReduktionsmaßstab min   : {min(FAKTOREN):.7f} \n"
+                         f"Reduktionsmaßstab max   : {max(FAKTOREN):.7f} \n"
+                         f"Reduktionsmaßstab mittel: {sum(FAKTOREN)/len(FAKTOREN):.7f} \n\n")
+            msg = msg + (
+                f"Anzahl Maschen : {anz_maschen} \n"
+                f"Anzahl Punkte  : {anz_punkte} \n\n"
+                f"X_min des DGM  : {x_min:_.3f} m\n"
+                f"X_max des DGM  : {x_max:_.3f} m\n"
+                f"X_mittel Koord.: {x_mittel:_.3f} m\n\n"
+                f"Y_min des DGM  : {y_min:_.3f} m\n"
+                f"Y_max des DGM  : {y_max:_.3f} m\n"
+                f"Y_mittel Koord.: {y_mittel:_.3f} m\n\n"
+                f"Z_min des DGM  : {z_min:_.3f} m\n"
+                f"Z_max des DGM  : {z_max:_.3f} m\n"
+                f"Z_mittel Koord.: {z_mittel:_.3f} m\n\n"
+                f"Abrechnungshöhe: {z0:_.4f} m\n\n"
+                f"Volumen oberhalb                 : {vol_above_abs:_.2f} m³\n"
+                f"Volumen unterhalb                : {vol_below_abs:_.2f} m³\n"
+                f"Ausgeglichen (signiert)          : {V_bal:_.2f} m³\n\n"
+                f"Horizontale Grundfläche oberhalb : {base_above:_.2f} m²\n"
+                f"Horizontale Grundfläche unterhalb: {base_below:_.2f} m²\n"
+                f"Gesamte Grundfläche              : {total_base:_.2f} m²\n\n"
+                f"Oberfläche oberhalb              : {surf_above:_.2f} m²\n"
+                f"Oberfläche unterhalb             : {surf_below:_.2f} m²\n"
+                f"Gesamte Oberfläche               : {total_surface:_.2f} m²\n\n"
+                f"Mittlere Z-Höhe: {z_mean:_.5f} m\n"
+                f"----------------------------------\n\n"
+            )
+            
+
+        self.log_box.moveCursor(QtGui.QTextCursor.End)
+        self.log_box.insertPlainText(msg)
+        self.log_box.repaint()
+
+
+dlg = VolumeDialog()
+dlg.exec()

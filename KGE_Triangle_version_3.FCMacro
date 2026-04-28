@@ -1,0 +1,816 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+
+import sys
+
+try:
+    import triangle
+except:
+    print("triangle konnte nicht geladen werden. Bitte installieren")
+    print("Beispiel :")
+    print("cd C:/Program Files/FreeCAD_1.0.0-conda-Windows-x86_64-py311/bin>")
+    print("python -m pip install triangle")
+    sys.exit()
+
+import os
+
+try:
+    active_file_with_path = App.ActiveDocument.FileName
+except:
+    print("Dieses Makro aus einer Zeichnung starten. Bitte zuerst eine Zeichnung anlegen und speichern")
+    sys.exit()
+
+import re
+import time
+
+
+from PySide import QtCore, QtGui, QtWidgets
+
+active_file_with_path = App.ActiveDocument.FileName
+active_filename = os.path.basename(active_file_with_path)
+ACTIVE_PATH = os.path.dirname(active_file_with_path)
+
+if ACTIVE_PATH == '':
+    ACTIVE_PATH = sys.argv[0] #setPathLatestDirectory
+active_sep = '/' #os.path.sep
+#print(active_file_with_path, '\n', active_filename, '\n', ACTIVE_PATH, '\n', active_sep)
+
+def open_file_dialog_1():
+    #file_ = filedialog.askopenfilename(initialdir = dgn_pfad, title="1 von 4: Waehle Umringkanten - line segments", filetypes=[("Text files", "*.tmp"), ("All files", "*.*")])
+    file_, _filter = QtGui.QFileDialog.getOpenFileName(None,"1 von 4: Waehle Umringkanten - line segments", ACTIVE_PATH ,"Textdateien (*.tmp);;Textdateien (*.txt *.asc);;Alle Dateien (*.*)", None)
+    return file_
+
+def open_file_dialog_2():
+    #file_ = filedialog.askopenfilename(initialdir = dgn_pfad, title="2. von 4. Waehle Innenkanten - line segments", filetypes=[("Text files", "*.tmp"), ("All files", "*.*")])
+    file_, _filter = QtGui.QFileDialog.getOpenFileName(None,"2. von 4. Waehle Innenkanten - line segments", ACTIVE_PATH ,"Textdateien (*.tmp);;Textdateien (*.txt *.asc);;Alle Dateien (*.*)", None)
+    return file_
+
+def open_file_dialog_3():
+    #file_ = filedialog.askopenfilename(initialdir = dgn_pfad, title="4. von 4. Waehle Lochkoordinaten - line in holes", filetypes=[("Text files", "*.tmp"), ("All files", "*.*")])
+    file_, _filter = QtGui.QFileDialog.getOpenFileName(None,"4. von 4. Waehle Lochkoordinaten - lines in holes", ACTIVE_PATH ,"Textdateien (*.tmp);;Textdateien (*.txt *.asc);;Alle Dateien (*.*)", None)
+    return file_
+
+def daten_einlesen(datei):
+    liste_ = []
+    with open(datei) as f:
+        for zeile in f:
+            liste_.append(zeile.strip())      #  am Ende wird \n entfernt sowie Leerzeichen am Enfang und Ende
+        return liste_
+
+def open_files_dialog():
+    #files_ = filedialog.askopenfilenames(initialdir = dgn_pfad, title="3. von 4. Waehle eine oder mehrere Punktdateien - coordinates", filetypes=[("Text files", "*.txt"), ("All files", "*.*")])
+    files_, _filter = QtGui.QFileDialog.getOpenFileNames(None,"3. von 4. Waehle eine oder mehrere Punktdateien - coordinates", ACTIVE_PATH ,"Textdateien (*.txt *.asc);;Alle Dateien (*.*)", None)
+    return files_
+    
+def dateien_einlesen(dateien):
+    liste_local = []
+    for datei in dateien:
+        with open(datei) as f:
+            for zeile in f:
+                liste_local.append(zeile.strip())      #  am Ende wird \n entfernt sowie Leerzeichen am Enfang und Ende
+        f.close()
+    return liste_local
+    
+def daten_aufbereiten(liste_, kontrolle_):
+    punkte_xyz = []
+    punkte_xy = []
+    x_ = []
+    y_ = []
+    z_ = []
+    mark_ = []
+
+    for j,zeile in enumerate(liste_):
+        #finde alle dezimalwerte vom format " 40.5 +79.9 123.12345  1.0 -5.67 "
+        #überlese " a45 52 1. bc"
+        #werte = re.findall(r"[-+]?\d+\.\d+",zeile)
+        werte = re.findall(r"[-+]?(?:\d+\.\d*|\.\d+|\d+)", zeile)
+
+        if len(werte) < 3 or len(werte) > 4:
+            #keine 3 dezimalwerte für x, y, z
+            #print('Die Zeile : ', zeile, '  wird überlesen.', ' Anzahl Dezimalzahlen : ', len(werte))
+            continue
+        else:
+            #print(werte)
+            if len(werte) == 3:
+                x = float(werte[0])
+                y = float(werte[1])
+                z = float(werte[2])
+            if len(werte) == 4:
+                x = float(werte(1))
+                y = float(werte(2))
+                z = float(werte(3))
+            #print(x, y, z)
+
+            #überlese identische punkte ?
+            # ist bei scipy.spatial.Delaunay und triangle nicht notwendig - werden nicht berücksichtigt
+            if ([x,y] in kontrolle_):continue
+
+            punkte_xyz.append([x, y, z])
+            punkte_xy.append([x, y])
+            x_.append(x)
+            y_.append(y)
+            z_.append(z)
+            mark_.append(0)
+    return punkte_xyz, punkte_xy, x_, y_, z_, mark_
+    
+def triangle_det_2d(dreieck):
+    #der absolutwert der determinante ist der doppelte flächeninhalt des dreiecks (=parallelogramm)
+    #das vorzeichen gibt die anordnung der punkte an: plus, wenn im gegenuhrzeigersinn (GUZ CCW)
+    #
+    #print(dreieck)
+    #p1 = dreieck[0]
+    #p2 = dreieck[1]
+    #p3 = dreieck[2]
+    #print(p1, p2, p3)
+
+    x1 = dreieck[0][0]
+    y1 = dreieck[0][1]
+    #z1 = dreieck[0][2]
+
+    x2 = dreieck[1][0]
+    y2 = dreieck[1][1]
+    #z2 = dreieck[1][2]
+
+    x3 = dreieck[2][0]
+    y3 = dreieck[2][1]
+    #z3 = dreieck[2][2]        
+
+    #print(x1, y1)
+    #print(x2, y2)
+    #print(x3, y3)
+
+    flaechehor = 0.5 * ((x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1))
+    # print(flaechehor)
+    return flaechehor
+
+def flaeche_masche(dreieck):
+ 
+    x1 = dreieck[0][0]
+    y1 = dreieck[0][1]
+    z1 = dreieck[0][2]
+
+    x2 = dreieck[1][0]
+    y2 = dreieck[1][1]
+    z2 = dreieck[1][2]
+
+    x3 = dreieck[2][0]
+    y3 = dreieck[2][1]
+    z3 = dreieck[2][2]        
+
+    #print(x1, y1, z1)
+    #print(x2, y2, z2)
+    #print(x3, y3, z3)
+
+    a1 = x2 - x1
+    a2 = y2 - y1
+    a3 = z2 - z1
+
+    b1 = x3 - x1
+    b2 = y3 - y1
+    b3 = z3 - z1
+
+    flaeche = 0.5 * ((a2 * b3 - a3 * b2)**2 + (a3 * b1 -  a1 * b3)**2 + (a1 * b2 - a2 * b1)**2)**0.5
+    #print(flaeche)
+    return flaeche
+
+
+def trianguliere(punkte_xy_,  mark_, segmente_, holes_):
+    #
+    #print('Anzahl Punkte in Koordinatenliste : ', len(punkte_xy_))
+    #file_text.insert(tk.END, 'Anzahl Punkte in Koordinatenliste : ' + str(len(punkte_xy_)) +'\n')
+    # Triangle
+    #print("Die Triangulierung wird gestartet")
+    #file_text.insert(tk.END, 'Die Triangulierung wird gestartet ' + '\n')
+    #root.update_idletasks()
+    triangle_window.log_box.moveCursor(QtGui.QTextCursor.End)
+    triangle_window.log_box.insertPlainText('\n' + 'Anzahl Punkte in Koordinatenliste : ' + str(len(punkte_xy_)) +'\n')
+    triangle_window.log_box.insertPlainText('Triangulierung: Berechnung wird gestartet ' + '\n')
+    triangle_window.log_box.repaint()
+    #
+    startzeit_3 = time.perf_counter()
+    if len(segmente_) > 0 and len(holes_) > 0 :
+        tri_ = dict(vertices=punkte_xy_ , vertex_markers=mark_ , segments=segmente_, holes = holes_)
+        tri2 = triangle.triangulate(tri_, 'p')
+    else:
+        if len(segmente_) > 0:
+            tri_ = dict(vertices=punkte_xy_ , vertex_markers=mark_ ,  segments=segmente_)
+            tri2 = triangle.triangulate(tri_, 'p')
+        else:
+            tri_ = dict(vertices=punkte_xy_)
+            tri2 = triangle.triangulate(tri_)
+
+    #print('Die Triangulierung erfolgte in : ', (time.perf_counter() - startzeit_3) * 1000, ' Milli-Sekunden')
+    #file_text.insert(tk.END, 'Die Triangulierung erfolgte in    :  {0:.3f}'.format((time.perf_counter() - startzeit_3) * 1000) + ' Milli-Sekunden' + '\n')
+    triangle_window.log_box.moveCursor(QtGui.QTextCursor.End)
+    triangle_window.log_box.insertPlainText('Die Berechnung erfolgte in    :  {0:.3f}'.format((time.perf_counter() - startzeit_3) * 1000) + ' Milli-Sekunden' + '\n')
+    triangle_window.log_box.repaint()
+
+    try:
+        tri = tri2['triangles'].tolist()
+        #print('Anzahl Dreicksmaschen in der Triangulation : ', len(tri2['triangles'].tolist()))
+        #file_text.insert(tk.END, 'Anzahl Dreicksmaschen in der Triangulation : ' + str(len(tri)) +'\n')
+        triangle_window.log_box.moveCursor(QtGui.QTextCursor.End)
+        triangle_window.log_box.insertPlainText('Anzahl Dreiecksmaschen in der Triangulation : ' + str(len(tri)) +'\n')
+        triangle_window.log_box.repaint()
+    except:
+        tri = []
+        #print("Keine Dreiecksmaschen vorhanden nach der Triangulierung")
+        #file_text.insert(tk.END, 'Keine Dreiecksmaschen vorhanden nach der Triangulierung' +'\n')
+        triangle_window.log_box.moveCursor(QtGui.QTextCursor.End)
+        triangle_window.log_box.insertPlainText('Keine Dreiecksmaschen vorhanden nach der Triangulierung' +'\n')
+        triangle_window.log_box.repaint()
+    #print('Die ersten 5 Maschen sind : ', tri[0:5] )
+    #root.update_idletasks()
+    return tri
+
+
+def maschen_bilden(tri_, punkte_xyz_):
+    summe_grund_fl = 0
+    summe_ober_fl = 0
+    maschen_koordinaten = []
+    z_min_limit = -9000.0      #kennzeichen für ungültige maschen
+    for i,masche in enumerate(tri_[:]):
+        #print(f'die ',i+1 ,'. Masche in tri : ',masche)
+        koordinaten_masche=[]
+        for j,punkt_id in enumerate(masche):
+            #print('Punkt_id ist : ',punkt_id)
+
+            punkt_xyz = punkte_xyz_[punkt_id]
+            #print('Die Koordinate in punkte_xyz ist : ',punkt_xyz)
+
+            koordinaten_masche.append(punkt_xyz)
+
+            #x_p = punkt_xyz[0]
+            #y_p = punkt_xyz[1]
+            #z_p = punkt_xyz[2]
+            #print(f' {x_p = }  {y_p = }  {z_p = }')
+
+            #koordinaten_p = tri.points[tri.simplices[i, j], :] # ist die 2d-Koordinate im np_array
+            #print(koordinaten_p)
+            
+        #print('Die Koordinaten der ', i+1, '. Masche sind : ',koordinaten_masche)
+        
+        # der nachfolgende test kann entfallen, weil:
+        #  in scipy und triangle gilt: for 2-D, the points are oriented counterclockwise.  
+        #test_im_guz = triangle_det_2d(koordinaten_masche)
+        #if test_im_guz < 0.0: print('Punktanordnung im UZ : ', test_im_guz)
+        if ((koordinaten_masche[0][2] < z_min_limit) or (koordinaten_masche[1][2] < z_min_limit) or (koordinaten_masche[2][2] < z_min_limit)): continue
+        # flaechenberechnungen
+        fl_grund_ = abs(triangle_det_2d(koordinaten_masche))
+
+        fl_masche_ = flaeche_masche(koordinaten_masche)
+
+        summe_grund_fl = summe_grund_fl + fl_grund_
+
+        summe_ober_fl = summe_ober_fl + fl_masche_
+
+        maschen_koordinaten.append(koordinaten_masche)
+    #print(maschen_koordinaten[0:5])
+    #print('Anzahl Maschen in maschen_koordinaten      : ', len(maschen_koordinaten))
+
+    #print('Grundfläche des DGM : {0:.3f}'.format(summe_grund_fl))
+
+    #print('Oberfläche  des DGM : {0:.3f}'.format(summe_ober_fl))
+
+    triangle_window.log_box.moveCursor(QtGui.QTextCursor.End)
+    triangle_window.log_box.insertPlainText('Anzahl Maschen in maschen_koordinaten       : ' + str(len(maschen_koordinaten)) + '\n')
+    triangle_window.log_box.insertPlainText('Grundflaeche des DGM : {0:.3f}'.format(summe_grund_fl)  + '\n')
+    triangle_window.log_box.insertPlainText('Oberflaeche  des DGM : {0:.3f}'.format(summe_ober_fl)  + '\n')
+    triangle_window.log_box.repaint()
+    #root.update_idletasks()
+    return maschen_koordinaten
+
+
+def bereich(x_, y_, z_):
+    x_min = min(x_)
+    y_min = min(y_)
+    z_min = min(z_)
+    z_min_limit = -9000.0
+    if z_min <= z_min_limit:
+        list_z = []
+        for i in range(len(z_)):
+            if z_[i] <= z_min_limit: continue
+            list_z.append(z_[i])
+        z_min = min(list_z)
+
+    x_max = max(x_)
+    y_max = max(y_)
+    z_max = max(z_)
+
+    diff = []
+    diff.append(abs(x_max - x_min))
+    diff.append(abs(y_max - y_min))
+    diff.append(abs(z_max - z_min))
+    diff_max = max(diff)
+
+    #print('Koordinatenbereich des DGM :')
+    #print(f' {x_min = } {y_min = } {z_min = }')
+    #print(f' {x_max = } {y_max = } {z_max = }')
+    #print(f' { diff_max = }')
+
+    triangle_window.log_box.moveCursor(QtGui.QTextCursor.End)
+    triangle_window.log_box.insertPlainText('Koordinatenbereich des Roh-DGM :'  + '\n')
+    triangle_window.log_box.insertPlainText(f' {x_min = } {y_min = } {z_min = }'  + '\n')
+    triangle_window.log_box.insertPlainText(f' {x_max = } {y_max = } {z_max = }'  + '\n' + '\n')
+    triangle_window.log_box.repaint()   
+    return x_min, y_min, z_min, x_max, y_max, z_max, diff_max
+
+def triangulation_to_freecad_mesh(punkte_xyz, tri):
+    import FreeCAD
+    import Mesh
+
+    # Punkte in FreeCAD-Vektoren umwandeln
+    fc_points = [FreeCAD.Vector(p[0], p[1], p[2]) for p in punkte_xyz]
+
+    # Mesh erzeugen
+    mesh = Mesh.Mesh()
+
+    # Dreiecke hinzufügen
+    for t in tri:
+        # t = [i1, i2, i3]
+        p1 = fc_points[t[0]]
+        p2 = fc_points[t[1]]
+        p3 = fc_points[t[2]]
+        mesh.addFacet(p1, p2, p3)
+
+    return mesh
+    
+def plot_to_freecad_mesh(punkte_xyz, tri):
+    mesh = triangulation_to_freecad_mesh(punkte_xyz, tri)
+    obj = App.ActiveDocument.addObject("Mesh::Feature", "TriMesh")
+    obj.Mesh = mesh
+    App.ActiveDocument.recompute()
+    
+    return True
+
+def triangulation_to_freecad_shapes(punkte_xyz, tri):
+    import FreeCAD
+    import Part
+
+    shapes = []
+
+    for t in tri:
+        # Punkt-IDs aus dem Dreieck
+        i1, i2, i3 = t
+
+        # FreeCAD-Vektoren erzeugen
+        p1 = FreeCAD.Vector(*punkte_xyz[i1])
+        p2 = FreeCAD.Vector(*punkte_xyz[i2])
+        p3 = FreeCAD.Vector(*punkte_xyz[i3])
+
+        # Kanten erzeugen
+        e1 = Part.LineSegment(p1, p2).toShape()
+        e2 = Part.LineSegment(p2, p3).toShape()
+        e3 = Part.LineSegment(p3, p1).toShape()
+
+        # Draht erzeugen
+        wire = Part.Wire([e1, e2, e3])
+
+        # Face erzeugen
+        face = Part.Face(wire)
+
+        shapes.append(face)
+
+    return shapes
+
+
+def plot_to_freecad_shapes(punkte_xyz, tri):
+    shapes = triangulation_to_freecad_shapes(punkte_xyz, tri)
+
+    for idx, shape in enumerate(shapes):
+            obj = App.ActiveDocument.addObject("Part::Feature", f"Triangle_{idx+1}")
+            obj.Shape = shape
+
+    App.ActiveDocument.recompute()
+
+    
+def triangulation_to_compounds(punkte_xyz, tri, max_faces_per_compound=200000):
+    import FreeCAD
+    import Part
+
+    z_min_limit = -9000.0 * 1000.0
+
+    faces = []
+    compounds = []
+
+    anz_maschen = 0
+    schritt = 1
+    step_value = 0
+
+    for t in tri:
+        i1, i2, i3 = t
+
+        p1 = FreeCAD.Vector(*punkte_xyz[i1])
+        p2 = FreeCAD.Vector(*punkte_xyz[i2])
+        p3 = FreeCAD.Vector(*punkte_xyz[i3])
+
+        if ((p1[2] < z_min_limit) or (p2[2] < z_min_limit) or (p3[2] < z_min_limit)):
+            continue
+
+        e1 = Part.LineSegment(p1, p2).toShape()
+        e2 = Part.LineSegment(p2, p3).toShape()
+        e3 = Part.LineSegment(p3, p1).toShape()
+
+        wire = Part.Wire([e1, e2, e3])
+        face = Part.Face(wire)
+
+        faces.append(face)
+        anz_maschen += 1
+
+        # Fortschritt
+        if anz_maschen % 1000 == 0:
+            step_value += schritt
+            step_value = max(0, min(step_value, triangle_window.progress_0.maximum()))
+            triangle_window.progress_0.setValue(step_value)
+        if anz_maschen % 100000 == 0:
+            schritt *= -1
+
+        # Chunk voll → Compound erzeugen
+        if len(faces) >= max_faces_per_compound:
+            compounds.append(Part.Compound(faces))
+            faces = []  # Reset
+
+    # Restliche Faces
+    if faces:
+        compounds.append(Part.Compound(faces))
+
+    return compounds
+
+def compound_of_compounds(compound_list):
+    import Part
+
+    # Falls nur ein Compound vorhanden ist → direkt zurückgeben
+    if len(compound_list) == 1:
+        return compound_list[0]
+
+    # Compound-of-Compounds erzeugen
+    return Part.Compound(compound_list)
+    
+def add_compound_of_compounds_to_doc(compound_list, name="KGE_CompoundOfCompounds"):
+    #import App
+    import Part
+
+    doc = App.ActiveDocument
+
+    if len(compound_list) == 1:
+        final_comp = compound_list[0]
+    else:
+        final_comp = Part.Compound(compound_list)
+
+    obj = doc.addObject("Part::Feature", name)
+    obj.Shape = final_comp
+    doc.recompute()
+
+    return obj
+
+   
+def plot_to_freecad_compound(punkte_xyz, tri, origin_s):
+    # Chunked Compounds erzeugen
+    compounds = triangulation_to_compounds(punkte_xyz, tri)
+    
+    # Compound-of-Compounds erzeugen
+    #big_comp = compound_of_compounds(compounds)
+
+    # Optional ins Dokument einfügen
+    #base_name = 'KGE_' + origin_s + '_FinalCompound'
+    #add_compound_of_compounds_to_doc(compounds, base_name)
+
+
+    doc = App.ActiveDocument
+    base_name = 'KGE_' + origin_s + '_TriangulationCompound'
+    
+    # Gruppe erzeugen
+    group = doc.addObject("App::DocumentObjectGroup", base_name + "_Group")
+    
+    # Einzelne Compounds einfügen
+    obj_list = []
+
+    for idx, comp in enumerate(compounds):
+        obj = doc.addObject("Part::Feature", f"{base_name}_{idx+1}")
+        obj.Shape = comp
+        obj.ViewObject.Visibility = False
+        obj_list.append(obj)
+        
+    # Compound-of-Compounds erzeugen
+    if len(compounds) == 1:
+        final_comp = compounds[0]
+    else:
+        final_comp = Part.Compound(compounds)
+
+    final_obj = doc.addObject("Part::Feature", base_name + "_ALL")
+    final_obj.Shape = final_comp
+
+    # Alles in die Gruppe packen
+    #group.addObjects(obj_list + [final_obj])
+    group.addObjects(obj_list)
+
+    doc.recompute()
+
+
+def main_trianguliere():
+    
+    #file_text.delete("1.0", tk.END)
+    #root.update_idletasks()
+
+    liste_umring = []
+    segments_o = []
+    punkte_xyz_o = []
+    punkte_xy_o = []
+    x_o = []
+    y_o = []
+    z_o = []    
+    mark_o=[]
+    datei_umring = open_file_dialog_1()
+    if datei_umring != '':
+        liste_umring = daten_einlesen(datei_umring)
+        #print('Anzahl Zeilen im Umring : ', len(liste_umring)) 
+        triangle_window.log_box.moveCursor(QtGui.QTextCursor.End)
+        triangle_window.log_box.setText('Anzahl Daten Zeilen im Umring           : ' + str(len(liste_umring)) + '\n')
+        triangle_window.log_box.repaint()
+        #
+        punkte_xyz_o, punkte_xy_o, x_o, y_o, z_o, mark_o = daten_aufbereiten(liste_umring,[])
+        # alle doppelten punkte entfernen:  list -> set -> list
+        punkte_set=set()
+        for punkt in punkte_xyz_o:
+            punkte_set.add((punkt[0], punkt[1], punkt[2]))
+            #print(punkt[0], punkt[1], punkt[2])
+        punkte_list_o = []
+        for item in punkte_set:punkte_list_o.append([item[0], item[1], item[2]])
+        #print(len(punkte_xyz_o), len(punkte_set), len(punkte_list_o))
+        #print(punkte_list_o[0:5], punkte_xyz_o[0:5])
+
+        if len(punkte_xyz_o) > 0:
+            lp_=len(punkte_xyz_o)
+            for i in range(0, lp_, 2):
+                punkt_1 = punkte_xyz_o[i]
+                j=0
+                if punkt_1 in punkte_list_o:
+                    j = punkte_list_o.index(punkt_1)
+                punkt_2 = punkte_xyz_o[i+1]
+                k=0
+                if punkt_2 in punkte_list_o:
+                    k = punkte_list_o.index(punkt_2)
+               
+                segments_o.append((j, k))
+                #print(punkt_1, punkt_2)
+            #print(segments_o[:5], ' ... ', segments_o[-5:])
+            punkte_xyz_o = []
+            punkte_xy_o = []
+            x_o = []
+            y_o = []
+            z_o = []
+            mark_o = []
+            for m in range(len(punkte_list_o)):
+                punkt_ = punkte_list_o[m]
+                punkte_xyz_o.append([punkt_[0], punkt_[1], punkt_[2]])
+                punkte_xy_o.append([punkt_[0], punkt_[1]])
+                x_o.append(punkt_[0])
+                y_o.append(punkt_[1])
+                z_o.append(punkt_[2])
+                mark_o.append(1)
+    # innere segmente (lines) einlesen
+    segments_s = []
+    punkte_xyz_o_s = punkte_xyz_o + []
+    punkte_xyz_s = []
+    punkte_xy_s = []
+    x_s = []
+    y_s = []
+    z_s = []    
+    mark_s=[]    
+    datei_innen = open_file_dialog_2()
+    if datei_innen != '':
+        liste_innen = daten_einlesen(datei_innen)
+        #print('Anzahl Zeilen Segmente innen : ', len(liste_innen)) 
+        triangle_window.log_box.moveCursor(QtGui.QTextCursor.End)
+        triangle_window.log_box.insertPlainText('Anzahl Daten Zeilen Segmente innen      : ' + str(len(liste_innen)) + '\n')
+        triangle_window.log_box.repaint()
+        #           
+        punkte_xyz_s, punkte_xy_s, x_s, y_s, z_s, mark_s = daten_aufbereiten(liste_innen,[])
+        # alle doppelten punkte entfernen:  list -> set -> list 
+        punkte_set_s=set()
+        for punkt in punkte_xyz_s:
+            punkte_set_s.add((punkt[0], punkt[1], punkt[2]))
+            #print(punkt[0], punkt[1], punkt[2])
+        punkte_xyz_o_s = punkte_xyz_o + []                    # die umringskoordinaten werden am ende ergänzt 
+        punkte_xy_s = []
+        x_s = []
+        y_s = []
+        z_s = []    
+        mark_s=[]
+        for item in punkte_set_s:
+            punkt_temp = [item[0], item[1], item[2]]
+            if punkt_temp in punkte_xyz_o:continue             # überlese punkte im umring
+            punkte_xyz_o_s.append([item[0], item[1], item[2]])
+            punkte_xy_s.append([item[0], item[1]])
+            x_s.append(item[0])
+            y_s.append(item[1])
+            z_s.append(item[2])
+            mark_s.append(0)
+
+        #print(len(punkte_xyz_s), len(punkte_set_s), len(punkte_list_o_s))
+        #print(punkte_list_o_s[0:5], punkte_xyz_o_s[0:5])
+        if len(punkte_xyz_s) > 0:
+            lp_=len(punkte_xyz_s)
+            for i in range(0, lp_, 2):               # jedes segment hat zwei koodinaten triple
+                punkt_1 = punkte_xyz_s[i]
+                j=0
+                if punkt_1 in punkte_xyz_o_s:
+                    j = punkte_xyz_o_s.index(punkt_1)
+                punkt_2 = punkte_xyz_s[i+1]
+                k=0
+                if punkt_2 in punkte_xyz_o_s:
+                    k = punkte_xyz_o_s.index(punkt_2)
+               
+                segments_s.append((j, k))
+                #print(punkt_1, punkt_2)
+            #print(segments_s[:5], ' ... ', segments_s[-5:])
+
+    # koordinatenpunkte einlesen
+    dateien = open_files_dialog()
+
+    if len(dateien) == 0 and datei_umring == '':
+        #print('Programmabbruch: keine datei gewählt')
+        #file_text.insert(tk.END, 'Programmabbruch: keine Koordinaten-datei gewählt' + '\n')
+        #root.update_idletasks()
+        triangle_window.log_box.moveCursor(QtGui.QTextCursor.End)
+        triangle_window.log_box.setText('Programmabbruch: keine Koordinaten Datei gewählt' + '\n')
+        triangle_window.log_box.repaint()
+        return
+    
+    #liste = daten_einlesen(datei)
+    liste_p = []
+    liste_p = dateien_einlesen(dateien)
+    #print('Anzahl Zeilen in der Punkte-datei:',len(liste_p))
+    triangle_window.log_box.moveCursor(QtGui.QTextCursor.End)
+    triangle_window.log_box.insertPlainText('Anzahl Daten Zeilen in der Punkte Datei : ' + str(len(liste_p)) + '\n')
+    triangle_window.log_box.repaint()
+    #
+    liste = liste_p
+    #           print('Die Zeilen 0:5 sind : ', liste[0:5])      
+    punkte_xyz_i, punkte_xy_i, x_i, y_i, z_i, mark_i = daten_aufbereiten(liste, (punkte_xy_o + punkte_xy_s))
+
+    punkte_xyz = punkte_xyz_o_s + punkte_xyz_i
+    punkte_xy = punkte_xy_o + punkte_xy_s + punkte_xy_i
+    x_ = x_o + x_s + x_i
+    y_ = y_o + y_s + y_i
+    z_ = z_o + z_s + z_i
+    mark_ = mark_o + mark_s + mark_i
+    segments_ = segments_o + segments_s
+
+    #print(punkte_xy[:5], punkte_xy_o[:5])
+    if len(punkte_xy) < 3:
+        
+        #print('Programmabbruch: Die dateien sind keine Koordinatendateien')
+        #file_text.insert(tk.END, 'Programmabbruch: Die dateien sind keine Koordinatendateien' + '\n')
+        #root.update_idletasks()
+        return
+        #sys.exit()
+    #           print('Anzahl Punkte in Koordinatenliste : ', len(punkte_xyz))
+
+    hole_points=[]    
+    datei_hole = open_file_dialog_3()
+    if datei_hole != '':
+        liste_holes = daten_einlesen(datei_hole)
+        #print('Anzahl Zeilen in holes: ', len(liste_holes))
+        #file_text.insert(tk.END, 'Anzahl Zeilen in holes            : ' + str(len(liste_holes)) + '\n')
+        #root.update_idletasks()
+        triangle_window.log_box.moveCursor(QtGui.QTextCursor.End) 
+        triangle_window.log_box.insertPlainText('Anzahl Daten Zeilen fuer Lochsegmente   : ' + str(len(liste_holes)) + '\n')
+        triangle_window.log_box.repaint()
+        #  
+        punkte_xyz_h, punkte_xy_h, x_h, y_h, z_h, mark_h = daten_aufbereiten(liste_holes,[])
+        hole_points = punkte_xy_h
+        #print(hole_points)
+
+    startzeit = time.perf_counter()
+    tri = trianguliere(punkte_xy, mark_, segments_, hole_points)
+
+    if len(tri) > 0:
+
+        maschen_koordinaten = maschen_bilden(tri, punkte_xyz)
+
+        x_min, y_min, z_min, x_max, y_max, z_max, diff_max = bereich(x_, y_, z_)
+        #
+        #print('Die Aufgabe erledigt in: ', (time.perf_counter() - startzeit) * 1000, ' Milli-Sekunden')
+        #file_text.insert(tk.END, 'Die Aufgabe erledigt in:    :  {0:.3f}'.format((time.perf_counter() - startzeit) * 1000) + ' Milli-Sekunden' + '\n')
+        #file_text.insert(tk.END, '\n')
+        #root.update_idletasks()
+        triangle_window.log_box.moveCursor(QtGui.QTextCursor.End)
+        triangle_window.log_box.insertPlainText('Die Aufgabe erledigt in:    :  {0:.3f}'.format((time.perf_counter() - startzeit) * 1000) + ' Milli-Sekunden' + '\n')
+        triangle_window.log_box.repaint()
+        
+        #fuer FreeCad muessen die Koordinaten eingepasst werden wegen limit von 2**32
+        origin_x = (x_min // 10**6) * 10**6
+        origin_y = (y_min // 10**6) * 10**6
+        origin_z = (z_min // 10**6) * 10**6
+
+        #origin_s = 'E_' + str(int(x_min // 10**6)) + '_N_' + str(int(y_min // 10**6)) + '_'
+        origin_s = 'E_' + str(int(x_min // 10**6)) + '_N_' + str(int(y_min // 10**6)) + '_El_' + str(int(z_min // 10**6)) + '_'
+        
+        #m in mm umrechnen
+        for idx, _punkt in enumerate(punkte_xyz):
+            punkte_xyz[idx][0] = (punkte_xyz[idx][0] - origin_x) * 1000.0
+            punkte_xyz[idx][1] = (punkte_xyz[idx][1] - origin_y) * 1000.0
+            punkte_xyz[idx][2] = (punkte_xyz[idx][2] - origin_z) * 1000.0
+
+        triangle_window.log_box.moveCursor(QtGui.QTextCursor.End)
+        triangle_window.log_box.insertPlainText(f'Koordinaten fuer FreeCad eingepasst (reduziert) East: {origin_x = } North: {origin_y = } Elevation: {origin_z = } Kennung : {origin_s =  }' + '\n')
+        triangle_window.log_box.insertPlainText('\n')
+        triangle_window.log_box.repaint()
+        
+        #test = plot_to_freecad_mesh(punkte_xyz, tri)
+        #test = plot_to_freecad_shapes(punkte_xyz, tri)
+        test = plot_to_freecad_compound(punkte_xyz, tri, origin_s)
+
+        triangle_window.log_box.moveCursor(QtGui.QTextCursor.End)
+        triangle_window.log_box.insertPlainText('Die gesamte Aufgabe erledigt in:   :  {0:.3f}'.format((time.perf_counter() - startzeit) * 1000) + ' Milli-Sekunden' + '\n')
+        triangle_window.log_box.update()
+        
+    return
+    
+
+class MainWindow(QtWidgets.QMainWindow):
+
+    def __init__(self):
+        super().__init__()
+        self.setup_window()
+        self.build_ui()
+
+    # ---------------------------------------------------------
+    # Fenster-Grundkonfiguration
+    # ---------------------------------------------------------
+    def setup_window(self):
+        self.setWindowTitle("KGE Triangulation für FreeCAD")
+        self.resize(800, 400)
+        self.move(250, 100)
+
+    # ---------------------------------------------------------
+    # UI-Aufbau
+    # ---------------------------------------------------------
+    def build_ui(self):
+        # Anleitungstext kompakt definiert
+        label_text = (
+            "1. Koordinaten Umringkanten einlesen oder abbrechen\n\n"
+            "2. Koordinaten Innenkanten einlesen oder abbrechen\n\n"
+            "3. Eine oder mehrere Koordinatendateien auswählen und einlesen\n\n"
+            "4. Koordinaten der Lochsegmente einlesen oder abbrechen\n"
+        )
+
+        # Label
+        instruction_label = QtWidgets.QLabel(label_text)
+        instruction_label.setWordWrap(True)
+        instruction_label.setFont(QtGui.QFont("Courier", 10))
+        instruction_label.setTextFormat(QtCore.Qt.PlainText)
+        instruction_label.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
+
+        # Protokollfeld
+        self.log_box = QtWidgets.QTextEdit()
+        self.log_box.setPlaceholderText("Hier wird ein Protokoll angezeigt:")
+        self.log_box.setFont(QtGui.QFont("Courier", 10))
+        
+        # Fortschrittsbalken
+        self.progress_0 = QtGui.QProgressBar()
+        self.progress_0.setMinimum(0)
+        self.progress_0.setMaximum(100)
+        self.progress_0.setValue(0)
+        self.progress_0.setVisible(True)
+        self.progress_0.setTextVisible(False)
+        
+        # Buttons
+        start_button = QtWidgets.QPushButton("Triangulierung starten")
+        start_button.clicked.connect(self.on_start)
+
+        exit_button = QtWidgets.QPushButton("Makro beenden")
+        exit_button.clicked.connect(self.close)
+
+        # Button-Layout
+        button_row = QtWidgets.QHBoxLayout()
+        button_row.addWidget(start_button)
+        button_row.addWidget(exit_button)
+
+        # Hauptlayout
+        layout = QtWidgets.QVBoxLayout()
+        layout.addWidget(instruction_label)
+        layout.addWidget(self.log_box)
+        layout.addWidget(self.progress_0)
+        layout.addLayout(button_row)
+
+        # Zentralwidget
+        container = QtWidgets.QWidget()
+        container.setLayout(layout)
+        self.setCentralWidget(container)
+
+    # ---------------------------------------------------------
+    # Callback für Start-Button
+    # ---------------------------------------------------------
+    def on_start(self):
+        # Platzhalter – hier kannst du deine Triangulationsfunktion einbinden
+        self.log_box.append("Daten einlesen und Triangulierung wird gestartet..."+"\n")
+        main_trianguliere()  # eine externe Funktion wird aufgerufen
+
+
+if __name__ == '__main__':
+    triangle_window = MainWindow()
+    triangle_window.show()
+    #print('fertig')
+    

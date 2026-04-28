@@ -1,0 +1,625 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+
+import FreeCAD as App
+import FreeCADGui as Gui
+import Draft
+from PySide import QtGui, QtCore, QtWidgets
+import csv
+import re
+import os
+import os.path
+import sys
+
+
+# ---------------------------------------------------------
+# Farbcodes definieren
+# ---------------------------------------------------------
+COLOR_MAP = {
+    "A": (1.0, 0.0, 0.0),
+    "B": (0.0, 1.0, 0.0),
+    "C": (0.0, 0.0, 1.0),
+    "D": (1.0, 1.0, 0.0),
+    "E": (1.0, 0.5, 0.0),
+}
+
+DEFAULT_COLOR = (0.0, 0.0, 0.0) #(1.0, 1.0, 1.0)
+
+GLOBAL_ORIGIN_X = 0.0
+GLOBAL_ORIGIN_Y = 0.0
+GLOBAL_ORIGIN_Z = 0.0
+
+LOADED_POINTS = []
+MIN_X = MIN_Y = MIN_Z = 0.0
+MAX_X = MAX_Y = MAX_Z = 0.0
+ZEILE_1 = ''
+
+try:
+    active_file_with_path = App.ActiveDocument.FileName
+except:
+    App.Console.PrintMessage("Dieses Makro aus einer Zeichnung starten."+"\n")
+    App.Console.PrintMessage("Bitte zuerst eine Zeichnung anlegen und speichern"+"\n")
+    sys.exit(0)
+
+active_file_with_path = App.ActiveDocument.FileName
+active_filename = os.path.basename(active_file_with_path)
+ACTIVE_PATH = os.path.dirname(active_file_with_path)
+
+if ACTIVE_PATH == '':
+    ACTIVE_PATH = sys.argv[0] #setPathLatestDirectory
+
+# ---------------------------------------------------------
+# CSV einlesen
+# ---------------------------------------------------------
+def load_csv_points(path, coord_order="xyz"):
+    points = []
+    separators = [",", ";", "\t", " "]
+
+    min_x = float("inf")
+    min_y = float("inf")
+    min_z = float("inf")
+
+    max_x = float("-inf")
+    max_y = float("-inf")
+    max_z = float("-inf")
+
+    auto_nr = 1
+
+    def is_float(s):
+        try:
+            float(s)
+            return True
+        except:
+            return False
+
+    def is_coord(s):
+        # Koordinaten sind Dezimalzahlen mit Punkt
+        return is_float(s) and "." in s
+
+    def is_point_number(s):
+        # Punktnummern haben KEINEN Dezimalpunkt
+        return "." not in s
+
+    def is_code(s):
+        # Code hat KEINEN Dezimalpunkt (alphanumerisch, nie Dezimalzahl)
+        return "." not in s
+
+    with open(path, "r", encoding="utf-8") as f:
+        zeile = 0
+        zeile_1 = ""
+
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+
+            # Kommentarzeilen überspringen
+            if line.startswith("#"):
+                continue
+
+            # Separator erkennen
+            sep = None
+            for s in separators:
+                if s in line:
+                    sep = s
+                    break
+            if sep is None:
+                continue
+
+            zeile += 1
+            if zeile == 1:
+                zeile_1 = line
+
+            parts = [p.strip() for p in line.split(sep)]
+            n = len(parts)
+            if n < 2:
+                continue
+
+            first = parts[0]
+
+            # Punktnummer-Erkennung
+            if is_point_number(first):
+                nr = first
+                coord_start = 1
+            else:
+                nr = str(auto_nr)
+                auto_nr += 1
+                coord_start = 0
+
+            remaining = n - coord_start
+            if remaining < 2:
+                continue
+
+            # --- Koordinaten + Code erkennen ---
+
+            # 3D + Code: X, Y, Z, CODE
+            if remaining >= 4 and \
+               is_coord(parts[coord_start]) and \
+               is_coord(parts[coord_start+1]) and \
+               is_coord(parts[coord_start+2]) and \
+               is_code(parts[coord_start+3]):
+                x = float(parts[coord_start])
+                y = float(parts[coord_start+1])
+                z = float(parts[coord_start+2])
+                code = parts[coord_start+3]
+
+            # 3D ohne Code: X, Y, Z
+            elif remaining == 3 and \
+                 is_coord(parts[coord_start]) and \
+                 is_coord(parts[coord_start+1]) and \
+                 is_coord(parts[coord_start+2]):
+                x = float(parts[coord_start])
+                y = float(parts[coord_start+1])
+                z = float(parts[coord_start+2])
+                code = ""
+
+            # 2D + Code: X, Y, CODE
+            elif remaining == 3 and \
+                 is_coord(parts[coord_start]) and \
+                 is_coord(parts[coord_start+1]) and \
+                 is_code(parts[coord_start+2]):
+                x = float(parts[coord_start])
+                y = float(parts[coord_start+1])
+                z = 0.0
+                code = parts[coord_start+2]
+
+            # 2D ohne Code: X, Y
+            elif remaining == 2 and \
+                 is_coord(parts[coord_start]) and \
+                 is_coord(parts[coord_start+1]):
+                x = float(parts[coord_start])
+                y = float(parts[coord_start+1])
+                z = 0.0
+                code = ""
+
+            else:
+                continue
+
+            # Koordinatenreihenfolge anwenden
+            if coord_order == "yxz":
+                x, y = y, x
+
+            points.append((nr, x, y, z, code))
+
+            # min-Werte aktualisieren
+            min_x = min(min_x, x)
+            min_y = min(min_y, y)
+            min_z = min(min_z, z)
+
+            # max-Werte aktualisieren
+            max_x = max(max_x, x)
+            max_y = max(max_y, y)
+            max_z = max(max_z, z)
+
+    if not points:
+        return [], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, ""
+
+    return points, min_x, min_y, min_z, max_x, max_y, max_z, zeile_1
+
+
+
+# ---------------------------------------------------------
+# 3D-Label erzeugen
+# ---------------------------------------------------------
+def create_label(doc, position, text, color):
+    label = doc.addObject("App::AnnotationLabel", text)
+    label.LabelText = text.split('-')
+    label.BasePosition = position
+    label.TextPosition = (0.0, 0.0, 0.0) #position + App.Vector(2, 2, 2)
+    label.ViewObject.TextColor = color
+    label.ViewObject.BackgroundColor = (1.0, 1.0, 1.0)
+    label.ViewObject.FontSize = 14
+    return label
+
+
+# ---------------------------------------------------------
+# Punkte erzeugen
+# ---------------------------------------------------------
+def create_points(points, min_x, min_y, min_z):
+    global GLOBAL_ORIGIN_X, GLOBAL_ORIGIN_Y, GLOBAL_ORIGIN_Z
+
+    doc = App.ActiveDocument
+    if doc is None:
+        doc = App.newDocument("PointDoc")
+
+    origin_x = (min_x // 10**6) * 10**6
+    origin_y = (min_y // 10**6) * 10**6
+    origin_z = (min_z // 10**6) * 10**6
+
+    origin_s = 'E_' + str(int(min_x // 10**6)) + '_N_' + str(int(min_y // 10**6)) + '_El_' + str(int(min_z // 10**6)) + '_'
+
+    group = doc.addObject("App::DocumentObjectGroup", origin_s + "Punkte")
+
+    GLOBAL_ORIGIN_X = origin_x
+    GLOBAL_ORIGIN_Y = origin_y
+    GLOBAL_ORIGIN_Z = origin_z
+
+    adjusted_points = []
+    for nr, x, y, z, code in points:
+        x_adj = (x - origin_x) * 1000.0
+        y_adj = (y - origin_y) * 1000.0
+        z_adj = (z - origin_z) * 1000.0
+        adjusted_points.append((nr, x_adj, y_adj, z_adj, code))
+
+    # 2D/3D Auswahl aus GUI
+    try:
+        place_2d = (gui.combo_dim.currentIndex() == 1)
+    except:
+        place_2d = False
+
+    for nr, x, y, z, code in adjusted_points:
+        color = COLOR_MAP.get(code, DEFAULT_COLOR)
+
+        # Originaler Z-Wert für Label
+        original_z = z
+
+        # Z-Wert für Punkt setzen
+        if place_2d:
+            z_for_point = 0.0
+        else:
+            z_for_point = z
+
+        pt = App.Vector(x, y, z_for_point)
+        p = Draft.make_point(pt)
+        p.Label = f"Punkt_{nr}_"
+        p.ViewObject.PointSize = 5
+        p.ViewObject.PointColor = color
+        group.addObject(p)
+
+        # Labeltext erweitern
+        if place_2d:
+            label_text = f"{p.Label} ({code}) -Z_orig={original_z/1000:.3f}"
+        else:
+            label_text = f"{p.Label} ({code})"
+
+        label = create_label(doc, pt, label_text, color)
+        group.addObject(label)
+
+    doc.recompute()
+    Gui.ActiveDocument.ActiveView.fitAll()
+
+# ---------------------------------------------------------
+# Export-Hilfsfunktionen
+# ---------------------------------------------------------
+def extract_number_and_code(label):
+    #print(label[0])
+    parts1 = []
+    parts1 = label[0].split('(')
+    #print(parts1)
+    parts2 = []
+    parts2 = parts1[0].split('Punkt_')
+    nummer_s = parts2[1].strip()
+    #print('nummer : ', nummer_s)
+    parts3 = []
+    parts3 = parts1[1].split(')')
+    code_s = parts3[0].strip()
+    #print('code   : ', code_s)
+    #print('nummer : ', nummer_s, 'code : ', code_s)
+    return nummer_s, code_s
+
+def extract_number(label):
+    #print(label)
+    parts1 = []
+    parts1 = label.split('Punkt_')
+    nummer_s = parts1[1].strip()
+    #print('nummer : ', nummer_s)
+    return nummer_s
+
+def collect_points_for_export(gruppe):
+    global GLOBAL_ORIGIN_X, GLOBAL_ORIGIN_Y, GLOBAL_ORIGIN_Z
+    GLOBAL_ORIGIN_X = 0.0
+    GLOBAL_ORIGIN_Y = 0.0
+    GLOBAL_ORIGIN_Z = 0.0
+
+    doc = App.ActiveDocument
+    if doc is None:
+        return None
+
+    group = gruppe #doc.getObject("Punkte")
+    if group is None:
+        return None
+    global_origin_parts = []
+    group_name = group.Label
+    global_origin_parts = group_name.split('_')
+    #print(len(global_origin_parts))
+    #print(global_origin_parts)
+    if len(global_origin_parts) > 6:
+	    if (global_origin_parts[0] == 'E' and global_origin_parts[2] == 'N' and global_origin_parts[4] == 'El'):
+		    GLOBAL_ORIGIN_X = int(global_origin_parts[1]) * 10**6
+		    GLOBAL_ORIGIN_Y = int(global_origin_parts[3]) * 10**6
+		    GLOBAL_ORIGIN_Z = int(global_origin_parts[5]) * 10**6
+    points = []
+    label_map = {}
+
+    for obj in group.Group:
+        if obj.TypeId == "App::AnnotationLabel":
+            nr_s, code_s = extract_number_and_code(obj.LabelText)
+            label_map[nr_s] = code_s
+    #print(label_map)
+    for obj in group.Group:
+        #print('obj = ', obj)
+        #print('obj type = ', obj.TypeId)
+        if obj.TypeId == "Part::FeaturePython" and hasattr(obj, "Shape"):
+            nr = extract_number(obj.Label)
+            #print('nummer_punkt : ', nr)
+            if not nr:
+                continue
+
+            v = obj.Shape.Vertexes[0].Point
+
+            x = round((v.x / 1000.0) + GLOBAL_ORIGIN_X , 3)
+            y = round((v.y / 1000.0) + GLOBAL_ORIGIN_Y , 3)
+            z = round((v.z / 1000.0) + GLOBAL_ORIGIN_Z , 3)
+
+            code = label_map.get(nr, "")
+
+            points.append([nr, x, y, z, code])
+
+    points.sort(key=lambda r: r[0])
+    return points
+
+
+def save_csv(points):
+    dlg = QtGui.QFileDialog()
+    dlg.setAcceptMode(QtGui.QFileDialog.AcceptSave)
+    dlg.setNameFilter("CSV Dateien (*.csv)")
+    dlg.setDefaultSuffix("csv")
+
+    if dlg.exec_():
+        path = dlg.selectedFiles()[0]
+    else:
+        return False
+
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f, delimiter=",")
+        for row in points:
+            writer.writerow(row)
+
+    QtGui.QMessageBox.information(None, "Export abgeschlossen",
+                                  f"CSV erfolgreich gespeichert:\n{path}")
+
+    return True
+
+
+# ---------------------------------------------------------
+# Dialog zum Auswählen einer Gruppe mit "Punkte"
+# ---------------------------------------------------------
+class PunkteGroupSelector(QtWidgets.QDialog):
+    def __init__(self):
+        super().__init__()
+
+        self.setWindowTitle("Eine Gruppe mit 'Punkte' auswählen")
+        self.setMinimumWidth(320)
+
+        layout = QtWidgets.QVBoxLayout(self)
+
+        self.list_widget = QtWidgets.QListWidget()
+        layout.addWidget(self.list_widget)
+
+        btn_layout = QtWidgets.QHBoxLayout()
+        layout.addLayout(btn_layout)
+
+        self.btn_select = QtWidgets.QPushButton("Punkte der selektierten Gruppe exportieren")
+        self.btn_close = QtWidgets.QPushButton("Schließen")
+
+        btn_layout.addWidget(self.btn_select)
+        btn_layout.addWidget(self.btn_close)
+
+        self.btn_select.clicked.connect(self.select_group)
+        self.btn_close.clicked.connect(self.close)
+
+        self.populate_groups()
+
+    def populate_groups(self):
+        """Alle Gruppen mit 'Punkte' im Label in die Liste einfügen."""
+        doc = App.ActiveDocument
+        if not doc:
+            return
+
+        self.groups = []
+
+        for obj in doc.Objects:
+            if obj.TypeId == "App::DocumentObjectGroup" and "Punkte" in obj.Label:
+                self.groups.append(obj)
+                self.list_widget.addItem(obj.Label)
+
+    def select_group(self):
+        """Die ausgewählte Gruppe in FreeCAD selektieren."""
+        anz = len(self.list_widget.selectedItems())
+        #print('anzahl : ', anz)
+        if anz != 1:
+	        return
+        idx = self.list_widget.currentRow()
+        #print(idx)
+        if idx < 0:
+            return
+
+        group = self.groups[idx]
+
+        Gui.Selection.clearSelection()
+        Gui.Selection.addSelection(group)
+
+        #print(group.Label)
+		
+        if group != None:
+	        punkte = collect_points_for_export(group)
+	        test = save_csv(punkte)
+
+        #QDialog.PointGUI.group_selected.setText(f"Gruppe selektiert: {group.Label}")
+
+        #App.Console.PrintMessage(f"Gruppe selektiert: {group.Label}\n")
+
+
+# ---------------------------------------------------------
+# GUI-Klasse
+# ---------------------------------------------------------
+class PointGUI(QtWidgets.QDialog):
+    def __init__(self):
+        super(PointGUI, self).__init__()
+        self.setWindowTitle("Punkt-Importer und Punkt_Exporter")
+
+        self.resize(500, 250)
+
+        self.combo_order = QtWidgets.QComboBox()
+        self.combo_order.addItems(["X, Y, Z", "Y, X, Z"])
+
+        self.combo_dim = QtWidgets.QComboBox()
+        self.combo_dim.addItems(["3D platzieren", "2D platzieren"])
+        self.combo_dim.setCurrentIndex(0)  # Default: 3D
+
+
+        self.btn_load = QtWidgets.QPushButton("Import: Koordinatendatei laden (CSV, TXT, ASC)")
+        self.btn_create = QtWidgets.QPushButton("Import: Punkte erzeugen")
+        #self.btn_export = QtWidgets.QPushButton("Export: Punkte exportieren")
+        self.btn_select_group = QtWidgets.QPushButton("Export: Punkte-Gruppe wählen und Punkte exportieren")
+        self.btn_close = QtWidgets.QPushButton("Schließen")
+
+        self.status = QtWidgets.QLabel("Bereit.")
+        self.label_leer = QtWidgets.QLabel(" ")
+
+        # Preview group
+        preview_group = QtWidgets.QGroupBox("Voransicht")
+        preview_layout = QtWidgets.QVBoxLayout()
+
+        
+        self.preview_label = QtWidgets.QLabel("ausgewaehlte Koordinatendatei")
+        self.preview_table = QtWidgets.QTableWidget()
+        self.preview_table.setColumnCount(5)
+        self.preview_table.setHorizontalHeaderLabels(
+            ["Name", "Easting", "Northing", "Elevation", "Code"]
+        )
+        self.preview_table.horizontalHeader().setStretchLastSection(True)
+        
+        # Hide row numbers
+        self.preview_table.verticalHeader().setVisible(False)
+        
+        preview_layout.addWidget(self.preview_label)
+        preview_layout.addWidget(self.preview_table)
+        preview_group.setLayout(preview_layout)
+        
+
+        layout = QtWidgets.QVBoxLayout()
+        layout.addWidget(QtWidgets.QLabel("Koordinatenreihenfolge:"))
+        layout.addWidget(self.combo_order)
+        layout.addWidget(self.btn_load)
+        layout.addWidget(preview_group)
+        layout.addWidget(self.status)
+        layout.addWidget(QtWidgets.QLabel("Punkte platzieren als:"))
+        layout.addWidget(self.combo_dim)
+
+        layout.addWidget(self.btn_create)
+        layout.addWidget(self.label_leer)
+        layout.addWidget(self.btn_select_group)
+        
+        #layout.addWidget(self.btn_export)
+         
+
+        layout.addWidget(self.btn_close)
+
+        self.setLayout(layout)
+
+        self.combo_order.currentIndexChanged.connect(self.xyz_yxz_was_changed)
+
+        self.btn_load.clicked.connect(self.load_csv)
+        self.btn_create.clicked.connect(self.create_points)
+        #self.btn_export.clicked.connect(self.export_points)
+        self.btn_select_group.clicked.connect(self.open_group_selector)
+        self.btn_close.clicked.connect(self.close)
+
+    def xyz_yxz_was_changed(self):
+        preview_infos = []
+        preview_info = self.preview_label.text()
+        preview_infos = preview_info.split('\n')
+        datei = preview_infos[0]
+        if os.path.isfile(datei):
+            if os.path.exists(datei):
+                self.load_csv_updated(datei)
+ 
+    def load_csv_updated(self, datei):
+        global LOADED_POINTS, MIN_X, MIN_Y, MIN_Z, MAX_X, MAX_Y, MAX_Z, ZEILE_1
+
+        order = "xyz" if self.combo_order.currentIndex() == 0 else "yxz"
+
+        LOADED_POINTS, MIN_X, MIN_Y, MIN_Z, MAX_X, MAX_Y, MAX_Z, ZEILE_1 = load_csv_points(datei, coord_order=order)
+
+        if not LOADED_POINTS:
+            self.status.setText("Fehler: Keine gültigen Punkte.")
+        else:
+            self.status.setText(f"{len(LOADED_POINTS)} Punkte geladen.")
+            self.preview_label.setText(datei + '\n' + '1. Zeile : ' + ZEILE_1)
+            #indices = [name, easting, northing, elevation, code]
+            indices = [0, 1, 2, 3, 4]
+            self.preview_data(LOADED_POINTS, indices)       
+
+    def load_csv(self):
+        global LOADED_POINTS, MIN_X, MIN_Y, MIN_Z, MAX_X, MAX_Y, MAX_Z, ZEILE_1
+
+        dlg = QtWidgets.QFileDialog(self)
+        dlg.setFileMode(QtWidgets.QFileDialog.ExistingFile)
+        dlg.setNameFilter("Textdateien (*.csv);;Textdateien (*.txt *.asc);;Alle Dateien (*.*)") #("CSV Dateien (*.csv)")
+        dlg.setDirectory(ACTIVE_PATH)
+
+        if dlg.exec():
+            path = dlg.selectedFiles()[0]
+            self.preview_label.setText(path + '\n')
+        else:
+            return
+
+        order = "xyz" if self.combo_order.currentIndex() == 0 else "yxz"
+
+        LOADED_POINTS, MIN_X, MIN_Y, MIN_Z, MAX_X, MAX_Y, MAX_Z, ZEILE_1 = load_csv_points(path, coord_order=order)
+
+        #LOADED_POINTS, MIN_X, MIN_Y, MIN_Z, ZEILE_1 = load_csv_points(path)
+
+        if not LOADED_POINTS:
+            self.status.setText("Fehler: Keine gültigen Punkte.")
+        else:
+            self.status.setText(f"{len(LOADED_POINTS)} Punkte geladen.")
+            self.preview_label.setText(path + '\n' + '1. Zeile : ' + ZEILE_1)
+            #indices = [name, easting, northing, elevation, code]
+            indices = [0, 1, 2, 3, 4]
+            self.preview_data(LOADED_POINTS, indices)
+
+
+    def preview_data(self, reader, indices):
+        """Fill the preview table with file data."""
+        self.preview_table.setRowCount(0)
+        for row in reader:
+            num_rows = self.preview_table.rowCount()
+            self.preview_table.insertRow(num_rows)
+            for col, index in enumerate(indices):
+                if index is None: continue
+                if index < len(row):
+                    self.preview_table.setItem(num_rows, col, QtWidgets.QTableWidgetItem(str(row[index])))
+        
+        # Resize columns to fit content
+        self.preview_table.resizeColumnsToContents()
+
+
+    def create_points(self):
+        if not LOADED_POINTS:
+            self.status.setText("Keine Punkte geladen.")
+            return
+
+        create_points(LOADED_POINTS, MIN_X, MIN_Y, MIN_Z)
+        self.status.setText("Punkte erzeugt.")
+
+    def export_points(self):
+        pts = collect_points_for_export()
+        if not pts:
+            self.status.setText("Keine Punkte zum Export gefunden.")
+            return
+
+        save_csv(pts)
+        self.status.setText("Export abgeschlossen.")
+
+    def open_group_selector(self):
+        dlg = PunkteGroupSelector()
+        dlg.exec()
+
+
+# ---------------------------------------------------------
+# Start GUI
+# ---------------------------------------------------------
+gui = PointGUI()
+gui.exec()
